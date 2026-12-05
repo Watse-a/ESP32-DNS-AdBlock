@@ -1,0 +1,10 @@
+# 16MB Flash 分区表（N16R8）
+# 顺序：otadata → ota_0 → ota_1 → nvs(128K) → custom_rules(64K) → rules
+# data 分区已删除（统计只保留 NVS 累计总数），偏移紧接排布
+# Name,   Type, SubType, Offset,   Size,     Flags
+otadata,    data, ota,     0x9000,   0x2000,
+ota_0,      app,  ota_0,   0x10000,  0x280000,
+ota_1,      app,  ota_1,   0x290000, 0x280000,
+nvs,        data, nvs,     0x510000, 0x20000,
+custom_rules,data, spiffs, 0x530000, 0x010000,
+rules,      data, spiffs,  0x540000, 0x400000,
