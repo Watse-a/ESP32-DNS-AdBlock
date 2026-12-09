@@ -47,7 +47,14 @@ typedef struct {
     bool        deleted;
 } filter_src_t;
 
-#define FILTER_N 3
+#define FILTER_N 4
+
+/* 内置源布局版本：改默认源表就 +1，开机发现版本不符时忽略 NVS 里的旧 B 记录，
+   按源码重建（NVS 只留用户在此之上的改名/改址/启停） */
+#define KEY_FL_VER "fl_ver"
+#define FL_VER     2
+
+static bool s_src_layout_reset = false;
 
 static filter_src_t s_filters[FILTER_N];
 
@@ -60,11 +67,12 @@ static void src_store_load(void);
 
 static void filters_init(void)
 {
-    /* 出厂内置三条规则源（可在页面改名/改址/删除，状态存 NVS） */
+    /* 出厂内置四条规则源（可在页面改名/改址/删除，状态另存 NVS） */
     static const struct { const char *name; const char *url; } def[FILTER_N] = {
-        { "AdGuard Chinese",  "https://filters.adtidy.org/extension/chromium/filters/224.txt" },
-        { "AWAvenue",         "https://adguardteam.github.io/HostlistsRegistry/assets/filter_53.txt" },
-        { "home-dns-adblock", "https://fastly.jsdelivr.net/gh/abclq/home-dns-adblock@main/dist/adguard-dns-full.txt" },
+        { "AWAvenue",           "https://adguardteam.github.io/HostlistsRegistry/assets/filter_53.txt" },
+        { "home-dns-adblock",   "https://fastly.jsdelivr.net/gh/abclq/home-dns-adblock@main/dist/adguard-dns-full.txt" },
+        { "AdGuard Mobile Ads", "https://raw.githubusercontent.com/AdguardTeam/AdguardFilters/master/MobileFilter/sections/adservers.txt" },
+        { "EasyList China",     "https://fastly.jsdelivr.net/gh/easylist/easylistchina@master/easylistchina.txt" },
     };
     for (int i = 0; i < FILTER_N; i++) {
         s_filters[i].id = i;
@@ -208,7 +216,7 @@ static void src_store_save(void)
     }
     heap_caps_free(buf);
     if (e != ESP_OK) { ESP_LOGE(TAG, "写规则源失败：%s", esp_err_to_name(e)); goto out; }
-    ESP_LOGI(TAG, "规则源已存 NVS：%d 字节，自定义 %d 条", off, s_extra_n);
+    ESP_LOGD(TAG, "规则源已存 NVS：%d 字节，自定义 %d 条", off, s_extra_n);
 out:
     if (s_src_mux) xSemaphoreGiveRecursive(s_src_mux);
 }
@@ -218,7 +226,7 @@ static void src_store_load(void)
     s_extra_n = 0;
     nvs_handle_t nh;
     if (nvs_open(NVS_NS_SRCS, NVS_READONLY, &nh) != ESP_OK) {
-        ESP_LOGI(TAG, "规则源：NVS 无记录（出厂为空）");
+        ESP_LOGD(TAG, "规则源：NVS 无记录（出厂为空）");
         return;
     }
     uint32_t len = 0;
@@ -250,6 +258,7 @@ static void src_store_load(void)
         if (line[1] != '\t') continue;
         char *q = line + 2;
         if (line[0] == 'B') {
+            if (s_src_layout_reset) continue;   /* 布局升级：丢弃旧的槽位记录，用源码默认 */
             int idx = atoi(q);
             q = strchr(q, '\t'); if (!q) continue; int on  = atoi(++q);
             q = strchr(q, '\t'); if (!q) continue; int del = atoi(++q);
@@ -475,8 +484,9 @@ static int wifi_rssi(void)
 static esp_err_t h_status(httpd_req_t *req)
 {
     /* 7 天有 336 个序列数字，再加源表/名单，4KB 静态缓冲会截断甚至越界。
-       改用 PSRAM 大缓冲，所有追加都检查剩余长度。 */
-    const size_t cap = 16384;
+       改用 PSRAM 大缓冲，所有追加都检查剩余长度。自定义名单已放宽到 512 条，
+       这里同步放大到 64KB，避免名单填满后 status 被截断。 */
+    const size_t cap = 65536;
     char *buf = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!buf) buf = heap_caps_malloc(cap, MALLOC_CAP_8BIT);
     if (!buf) return send_json(req, "{\"error\":\"oom\"}");
@@ -1081,6 +1091,137 @@ static esp_err_t h_top(httpd_req_t *req)
     return httpd_resp_send(req, buf, n);
 }
 
+/* ---------- 单个客户端的最近查询记录 ----------
+   GET /api/client?ip=192.168.0.161  →  [{"t":1733,"ip":"..","d":"a.com","b":1},...] */
+static esp_err_t h_client(httpd_req_t *req)
+{
+    const size_t cap = 20480;
+    char *buf = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = heap_caps_malloc(cap, MALLOC_CAP_8BIT);
+    if (!buf) return send_json(req, "{\"error\":\"oom\"}");
+
+    char qs[96] = {0}, ip[24] = {0};
+    size_t ql = httpd_req_get_url_query_len(req);
+    if (ql > 0 && ql < sizeof(qs) &&
+        httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK)
+        httpd_query_key_value(qs, "ip", ip, sizeof(ip));
+
+    buf[0] = '[';
+    dns_qlog_dump(ip, buf + 1, cap - 3);
+    size_t sl = strlen(buf + 1);
+    buf[1 + sl] = ']';
+    buf[2 + sl] = '\0';
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t r = httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
+    heap_caps_free(buf);
+    return r;
+}
+
+/* ---------- 自定义规则整段文本 ---------- */
+static int json_unescape_str(const char *body, const char *key, char *out, size_t cap)
+{
+    char pat[32];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(body, pat);
+    if (!p) return -1;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return -1;
+    p = strchr(p, '"');
+    if (!p) return -1;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < cap) {
+        if (*p == '\\' && p[1]) {
+            char c = p[1];
+            p += 2;
+            if (c == 'n') out[i++] = '\n';
+            else if (c == 'r') { }
+            else if (c == 't') out[i++] = '\t';
+            else if (c == 'u') { p += 4; }
+            else out[i++] = c;
+            continue;
+        }
+        out[i++] = *p++;
+    }
+    out[i] = '\0';
+    return (int)i;
+}
+
+/* GET /api/custom/text → {"text":"...","bl":n,"wl":m} */
+static esp_err_t h_custom_text_get(httpd_req_t *req)
+{
+    const size_t tcap = 16384, ocap = 24576;
+    char *t = heap_caps_malloc(tcap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!t) t = heap_caps_malloc(tcap, MALLOC_CAP_8BIT);
+    char *o = heap_caps_malloc(ocap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!o) o = heap_caps_malloc(ocap, MALLOC_CAP_8BIT);
+    if (!t || !o) {
+        if (t) heap_caps_free(t);
+        if (o) heap_caps_free(o);
+        return send_json(req, "{\"error\":\"oom\"}");
+    }
+
+    dns_custom_text_get(t, tcap);
+    size_t w = 0;
+    w += (size_t)snprintf(o + w, ocap - w, "{\"bl\":%d,\"wl\":%d,\"text\":\"",
+                          dns_custom_count(true), dns_custom_count(false));
+    for (const char *p = t; *p && w + 8 < ocap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\n')      { o[w++] = '\\'; o[w++] = 'n'; }
+        else if (c == '\r') { }
+        else if (c == '\t') { o[w++] = '\\'; o[w++] = 't'; }
+        else if (c == '"')  { o[w++] = '\\'; o[w++] = '"'; }
+        else if (c == '\\') { o[w++] = '\\'; o[w++] = '\\'; }
+        else if (c < 0x20)  { }
+        else o[w++] = (char)c;
+    }
+    o[w++] = '"';
+    o[w++] = '}';
+    o[w] = '\0';
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t r = httpd_resp_send(req, o, HTTPD_RESP_USE_STRLEN);
+    heap_caps_free(t);
+    heap_caps_free(o);
+    return r;
+}
+
+/* POST /api/custom/text  {"text":"..."} */
+static esp_err_t h_custom_text_post(httpd_req_t *req)
+{
+    const size_t cap = 16384;
+    char *body = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!body) body = heap_caps_malloc(cap, MALLOC_CAP_8BIT);
+    char *txt = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!txt) txt = heap_caps_malloc(cap, MALLOC_CAP_8BIT);
+    if (!body || !txt) {
+        if (body) heap_caps_free(body);
+        if (txt) heap_caps_free(txt);
+        return send_json(req, "{\"ok\":0,\"error\":\"内存不足\"}");
+    }
+    if (read_body(req, body, cap) <= 0) {
+        heap_caps_free(body);
+        heap_caps_free(txt);
+        return send_json(req, "{\"ok\":0,\"error\":\"内容为空\"}");
+    }
+    if (json_unescape_str(body, "text", txt, cap) < 0) txt[0] = '\0';
+
+    int bl = 0, wl = 0, rx = 0;
+    esp_err_t e = dns_custom_text_set(txt, &bl, &wl, &rx);
+    heap_caps_free(body);
+    heap_caps_free(txt);
+
+    if (e == ESP_ERR_NO_MEM) return send_json(req, "{\"ok\":0,\"error\":\"名单已满或内存不足\"}");
+    if (e != ESP_OK)         return send_json(req, "{\"ok\":0,\"error\":\"保存失败\"}");
+
+    char out[96];
+    snprintf(out, sizeof(out), "{\"ok\":1,\"bl\":%d,\"wl\":%d,\"rx\":%d}", bl, wl, rx);
+    return send_json(req, out);
+}
+
 static esp_err_t h_mem(httpd_req_t *req)
 {
     char *out = heap_caps_malloc(2560, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1137,6 +1278,9 @@ static const httpd_uri_t U_MEM    = { .uri = "/api/mem",           .method = HTT
 static const httpd_uri_t U_OTA    = { .uri = "/api/ota",           .method = HTTP_POST, .handler = h_ota };
 static const httpd_uri_t U_CLEAR  = { .uri = "/api/data/clear",    .method = HTTP_POST, .handler = h_clear };
 static const httpd_uri_t U_TOP    = { .uri = "/api/top",           .method = HTTP_GET,  .handler = h_top };
+static const httpd_uri_t U_CLIENT = { .uri = "/api/client",        .method = HTTP_GET,  .handler = h_client };
+static const httpd_uri_t U_CTXT   = { .uri = "/api/custom/text",   .method = HTTP_GET,  .handler = h_custom_text_get };
+static const httpd_uri_t U_CSET   = { .uri = "/api/custom/text",   .method = HTTP_POST, .handler = h_custom_text_post };
 
 bool dns_protection_enabled(void) { return s_protect; }
 
@@ -1148,7 +1292,18 @@ esp_err_t admin_web_start(void)
     if (cfg_get_u8(KEY_PROTECT, &v)) s_protect = (v != 0);
     s_src_mux = xSemaphoreCreateRecursiveMutex();
     filters_init();
-    filters_load();
+    {
+        uint8_t fv = 0;
+        bool fresh = !cfg_get_u8(KEY_FL_VER, &fv) || fv != FL_VER;
+        /* 布局变了：先按源码默认重建，再落盘覆盖旧的槽位记录 */
+        s_src_layout_reset = fresh;
+        filters_load();
+        if (fresh) {
+            cfg_set_u8(KEY_FL_VER, FL_VER);
+            src_store_save();
+            ESP_LOGI(TAG, "规则源布局升级到 v%d，已按源码重建 %d 条内置源", FL_VER, FILTER_N);
+        }
+    }
     extra_load();
     if (!cfg_get_str(DNS_UP_KEY, s_dns_up, sizeof(s_dns_up)) || !s_dns_up[0])
         snprintf(s_dns_up, sizeof(s_dns_up), DNS_DEF_UP);
@@ -1182,9 +1337,12 @@ esp_err_t admin_web_start(void)
     httpd_register_uri_handler(srv, &U_RUPD);
     httpd_register_uri_handler(srv, &U_RSTA);
     httpd_register_uri_handler(srv, &U_MEM);
-httpd_register_uri_handler(srv, &U_OTA);
-httpd_register_uri_handler(srv, &U_CLEAR);
-httpd_register_uri_handler(srv, &U_TOP);
+    httpd_register_uri_handler(srv, &U_OTA);
+    httpd_register_uri_handler(srv, &U_CLEAR);
+    httpd_register_uri_handler(srv, &U_TOP);
+    httpd_register_uri_handler(srv, &U_CLIENT);
+    httpd_register_uri_handler(srv, &U_CTXT);
+    httpd_register_uri_handler(srv, &U_CSET);
 
     /* 配网门户挂在同一实例上（/wifi、/scan、/submit …） */
     portal_web_register(srv);

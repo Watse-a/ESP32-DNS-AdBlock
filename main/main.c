@@ -8,6 +8,7 @@
 #include "esp_log.h"
 #include "esp_psram.h"
 #include "esp_sntp.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -18,6 +19,26 @@
 
 static const char *TAG = "dns";
 
+/* 对时成功后把 SNTP 收掉：它的任务和缓冲只在对时那一小会儿有用，
+   收掉能把 2~3KB 内部 RAM 还给堆。时钟已经写进系统 RTC，继续走。 */
+static void sntp_release_cb(void *arg)
+{
+    (void)arg;
+    esp_sntp_stop();
+    ESP_LOGI(TAG, "对时完成，SNTP 已收掉（内部RAM 空闲 %uK）",
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+}
+
+static void sntp_synced_cb(struct timeval *tv)
+{
+    (void)tv;
+    static esp_timer_handle_t rel;
+    if (rel) return;
+    esp_timer_create_args_t a = { .callback = sntp_release_cb, .name = "sntp_off" };
+    /* 不能在 SNTP 自己的任务里删自己，交给定时器 300ms 后收尾 */
+    if (esp_timer_create(&a, &rel) == ESP_OK) esp_timer_start_once(rel, 300 * 1000ULL);
+}
+
 /* 时区 + SNTP：定时任务要按本地时间判断 12:00 */
 static void time_sync_start(void)
 {
@@ -27,12 +48,22 @@ static void time_sync_start(void)
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "ntp.aliyun.com");
     esp_sntp_setservername(1, "cn.pool.ntp.org");
+    esp_sntp_set_time_sync_notification_cb(sntp_synced_cb);
     esp_sntp_init();
     ESP_LOGI(TAG, "SNTP 已启动（CST-8）");
 }
 
 void app_main(void)
 {
+    /* 串口降噪：先全静音到 WARN，只放行本项目 6 个模块的关键节点 */
+    esp_log_level_set("*", ESP_LOG_WARN);
+    esp_log_level_set("dns", ESP_LOG_INFO);
+    esp_log_level_set("admin", ESP_LOG_INFO);
+    esp_log_level_set("rules", ESP_LOG_INFO);
+    esp_log_level_set("stats", ESP_LOG_INFO);
+    esp_log_level_set("wifi_prov", ESP_LOG_INFO);
+    esp_log_level_set("portal", ESP_LOG_INFO);
+
     esp_chip_info_t chip;
     esp_chip_info(&chip);
     uint32_t flash_size = 0;

@@ -115,7 +115,7 @@ static void ap_close_cb(void *arg)
     s_ap_on = false;
     if (s_ap) esp_netif_dhcps_stop(s_ap);
     esp_wifi_set_mode(WIFI_MODE_STA);
-    ESP_LOGI(TAG, "配网热点已关闭，切纯 STA");
+    ESP_LOGD(TAG, "配网热点已关闭，切纯 STA");
 }
 
 static void apply_ap_config(void)
@@ -188,7 +188,7 @@ static bool pick_strongest_ap(const char *ssid)
         if (recs[i].rssi > recs[best].rssi) best = i;
     memcpy(s_up_bssid, recs[best].bssid, 6);
     s_up_bssid_valid = true;
-    ESP_LOGI(TAG, "同名 AP 共 %d 个，选最强 " MACSTR " RSSI=%d 信道=%d",
+    ESP_LOGD(TAG, "同名 AP 共 %d 个，选最强 " MACSTR " RSSI=%d 信道=%d",
              (int)n, MAC2STR(s_up_bssid), recs[best].rssi, recs[best].primary);
     return true;
 }
@@ -207,7 +207,7 @@ static void conn_task(void *arg)
             apply_sta_config_pin(s_up_ssid, s_up_pass, s_mem_bssid, s_mem_ch);
             esp_wifi_disconnect();
             esp_wifi_connect();
-            ESP_LOGI(TAG, "直连上次 AP " MACSTR " 信道 %d（跳过扫描）",
+            ESP_LOGD(TAG, "直连上次 AP " MACSTR " 信道 %d（跳过扫描）",
                      MAC2STR(s_mem_bssid), (int)s_mem_ch);
             continue;
         }
@@ -216,7 +216,7 @@ static void conn_task(void *arg)
         apply_sta_config(s_up_ssid, s_up_pass, found);
         esp_wifi_disconnect();
         esp_wifi_connect();
-        ESP_LOGI(TAG, "发起连接 %s%s", s_up_ssid, found ? "（已锁定最强 BSSID）" : "");
+        ESP_LOGD(TAG, "发起连接 %s%s", s_up_ssid, found ? "（已锁定最强 BSSID）" : "");
     }
 }
 
@@ -227,11 +227,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
         wifi_event_ap_staconnected_t *e = data;
-        ESP_LOGI(TAG, "配网手机接入 " MACSTR "，AID=%d", MAC2STR(e->mac), e->aid);
+        ESP_LOGD(TAG, "配网手机接入 " MACSTR "，AID=%d", MAC2STR(e->mac), e->aid);
 
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STADISCONNECTED) {
         wifi_event_ap_stadisconnected_t *e = data;
-        ESP_LOGI(TAG, "配网手机离开 " MACSTR "，原因=%d", MAC2STR(e->mac), e->reason);
+        ESP_LOGD(TAG, "配网手机离开 " MACSTR "，原因=%d", MAC2STR(e->mac), e->reason);
 
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         bool has = s_status.sta_ssid[0];
@@ -281,7 +281,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
             esp_timer_create_args_t ta = { .callback = ap_close_cb, .name = "ap_off" };
             if (esp_timer_create(&ta, &t) == ESP_OK) {
                 esp_timer_start_once(t, AP_CLOSE_DELAY_MS * 1000ULL);
-                ESP_LOGI(TAG, "已联网，%d ms 后关闭配网热点", AP_CLOSE_DELAY_MS);
+                ESP_LOGD(TAG, "已联网，%d ms 后关闭配网热点", AP_CLOSE_DELAY_MS);
             } else {
                 ap_close_cb(NULL);
             }
@@ -294,13 +294,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
             s_status.sta_channel = info.primary;
             strncpy(s_status.sta_ssid, (char *)info.ssid, sizeof(s_status.sta_ssid) - 1);
             status_unlock();
-            ESP_LOGI(TAG, "上游 RSSI=%d dBm，信道=%d", info.rssi, info.primary);
+            ESP_LOGD(TAG, "上游 RSSI=%d dBm，信道=%d", info.rssi, info.primary);
 
             /* v3.0.10：关掉 WiFi 省电。IDF 默认 WIFI_PS_MIN_MODEM，空闲时射频
                睡到下一个 DTIM 才醒来收包，实测局域网 HTTP 延迟 100~300ms、
                TLS 握手要 5 秒，网页遥控和电台拉流都被这一条拖慢。 */
             esp_wifi_set_ps(WIFI_PS_NONE);
-            ESP_LOGW(TAG, "WiFi 省电已关闭（WIFI_PS_NONE），局域网延迟应降到几十毫秒");
+            ESP_LOGD(TAG, "WiFi 省电已关闭（WIFI_PS_NONE），局域网延迟应降到几十毫秒");
             /* 记住这次成功的 AP，下次开机直连它（跳过扫描） */
             s_pin_attempt = false;
             nvs_save_mem_ap(info.bssid, info.primary);
@@ -448,7 +448,7 @@ esp_err_t wifi_prov_save_upstream(const char *ssid, const char *pass){
         esp_wifi_disconnect();
         esp_wifi_connect();
     }
-    ESP_LOGI(TAG, "已保存上游凭据，交连接任务挑最强 AP：%s", ssid);
+    ESP_LOGD(TAG, "已保存上游凭据，交连接任务挑最强 AP：%s", ssid);
     return ESP_OK;
 }
 
@@ -509,19 +509,19 @@ void wifi_prov_start(void)
     /* v3.0.10：WiFi 关省电必须在 esp_wifi_start 之后立刻设，默认 MIN_MODEM 会让
        射频睡到下一个 DTIM 才收包（实测局域网 HTTP 稳定卡在 ~110ms、TLS 握手 5 秒） */
     esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
-    ESP_LOGW(TAG, "WiFi 省电 -> NONE (%s)", ps_err == ESP_OK ? "ok" : esp_err_to_name(ps_err));
+    ESP_LOGD(TAG, "WiFi 省电 -> NONE (%s)", ps_err == ESP_OK ? "ok" : esp_err_to_name(ps_err));
 
     /* 发射功率固定 20 dBm（单位 0.25 dBm：20 dBm = 80） */
     esp_err_t tx_err = esp_wifi_set_max_tx_power(TX_POWER_20DBM);
     int8_t tx_now = 0;
     esp_wifi_get_max_tx_power(&tx_now);
-    ESP_LOGW(TAG, "WiFi 发射功率 -> %d dBm (设 %s，当前 %d.%02d dBm)",
+    ESP_LOGD(TAG, "WiFi 发射功率 -> %d dBm (设 %s，当前 %d.%02d dBm)",
              TX_POWER_20DBM / 4, tx_err == ESP_OK ? "ok" : esp_err_to_name(tx_err),
              tx_now / 4, (tx_now % 4) * 25);
 
     if (s_ap) {
         esp_netif_dhcps_start(s_ap);
-        ESP_LOGI(TAG, "配网 AP DHCP 已启动，地址 192.168.4.1");
+        ESP_LOGD(TAG, "配网 AP DHCP 已启动，地址 192.168.4.1");
     }
 
     ESP_LOGI(TAG, "启动完成，%s", has_creds ? "已配置上游，STA 连接中" : "进入配网热点 " PROV_AP_SSID);

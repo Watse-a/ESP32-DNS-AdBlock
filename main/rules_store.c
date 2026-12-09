@@ -22,6 +22,7 @@
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_crc.h"
+#include "esp_timer.h"
 #include "nvs.h"
 
 #include "rules_store.h"
@@ -202,7 +203,7 @@ esp_err_t rules_store_init(void)
         return ESP_ERR_NOT_FOUND;
     }
     if (load_main()) {
-        ESP_LOGI(TAG, "rules 分区已有：拦截 %lu / 白名单 %lu（头版本 v%u）",
+        ESP_LOGD(TAG, "rules 分区已有：拦截 %lu / 白名单 %lu（头版本 v%u）",
                  (unsigned long)s_hdr.block_n, (unsigned long)s_hdr.allow_n,
                  (unsigned)s_hdr.ver);
         return ESP_OK;
@@ -218,7 +219,7 @@ esp_err_t rules_store_init(void)
     memset(&s_hdr, 0, sizeof(s_hdr));
     s_hdr.magic = HDR_MAGIC;
     s_hdr.ver = HDR_VER;
-    ESP_LOGI(TAG, "rules 分区为空（偏移 0x%lx，大小 %luKB）",
+    ESP_LOGD(TAG, "rules 分区为空（偏移 0x%lx，大小 %luKB）",
              (unsigned long)s_part->address, (unsigned long)(s_part->size / 1024));
     return ESP_OK;
 }
@@ -372,7 +373,7 @@ static esp_err_t fetch_one(const char *url, uint32_t *added)
         esp_http_client_config_t cfg = {
             .url = url,
             .timeout_ms = 20000,
-            .buffer_size = 4096,
+            .buffer_size = 2048,
             .crt_bundle_attach = esp_crt_bundle_attach,
             .keep_alive_enable = false,
         };
@@ -421,7 +422,7 @@ static esp_err_t fetch_one(const char *url, uint32_t *added)
 
         off += got;
         snprintf(s_stage, sizeof(s_stage), "下载 %ldKB", off / 1024);
-        ESP_LOGI(TAG, "段 code=%d off=%ld got=%ld cl=%ld", code, off, got, (long)cl);
+        ESP_LOGD(TAG, "段 code=%d off=%ld got=%ld cl=%ld", code, off, got, (long)cl);
 
         if (code == 200) break;                              /* 服务器忽略 Range */
         bool seg_full = (cl <= 0) || (got >= cl);
@@ -528,7 +529,7 @@ static esp_err_t backup_current(void)
         off += n;
     }
     if (e != ESP_OK) ESP_LOGE(TAG, "备份旧规则失败：%s", esp_err_to_name(e));
-    else ESP_LOGI(TAG, "旧规则已备份到分区尾部 0x%lx（%u 字节）",
+    else ESP_LOGD(TAG, "旧规则已备份到分区尾部 0x%lx（%u 字节）",
                   (unsigned long)bak, (unsigned)blen);
     return e;
 }
@@ -662,7 +663,7 @@ static void update_run(void)
         if (fe == ESP_OK) {
             ok_src++;
             rules_stat_set(s_src[i].url, added, (uint32_t)time(NULL));
-            ESP_LOGI(TAG, "源「%s」本次 %lu 条", s_src[i].name, (unsigned long)added);
+            ESP_LOGD(TAG, "源「%s」本次 %lu 条", s_src[i].name, (unsigned long)added);
         } else if (fe == ESP_ERR_INVALID_SIZE) {
             /* 没下完：不写表，免得用残缺表覆盖掉完整表 */
             if (bad_src == 0) snprintf(s_err, sizeof(s_err), "%.24s 未下完", s_src[i].name);
@@ -709,46 +710,59 @@ done:
     s_busy = false;
 }
 
-/* ---------------- 调度：开机一次 + 每天 12:00 ---------------- */
+/* ---------------- 调度：定时器轮询 + 按需临时任务 ---------------- */
 
 static volatile bool s_kick = false;
+static bool s_sched_ready = false;     /* 联网门闩：开机不自动更新 */
+static int  s_last_day = -1;
+static esp_timer_handle_t s_tick;
 
 void rules_update_request(void)
 {
     s_kick = true;
 }
 
-static void sched_task(void *arg)
+/* 真正干活的一次性任务：跑完自删。平时这 7KB 栈还给堆，只在更新那一两分钟存在 */
+static void upd_task(void *arg)
 {
     (void)arg;
-    bool boot_done = false;
-    int  last_day = -1;
+    update_run();           /* 内部负责置位/清除 s_busy */
+    vTaskDelete(NULL);
+}
 
-    for (;;) {
-        wifi_status_t ws;
-        wifi_prov_get_status(&ws);
+/* 1 秒一次的轻量巡检：判断联网、12:00、是否有更新请求 */
+static void sched_tick(void *arg)
+{
+    (void)arg;
 
-        /* 联网后只解除调度门闩：开机不再自动更新，手动或每天 12:00 才跑 */
-        if (!boot_done && ws.sta_connected && ws.sta_ip[0]) {
-            boot_done = true;
-            ESP_LOGI(TAG, "联网完成，规则调度就绪（开机不自动更新）");
-        }
+    wifi_status_t ws;
+    wifi_prov_get_status(&ws);
+    if (!ws.sta_connected || !ws.sta_ip[0]) return;
 
-        /* 每天 12:00 */
-        time_t now = time(NULL);
-        struct tm tmv;
-        localtime_r(&now, &tmv);
-        if (tmv.tm_year > 120 && tmv.tm_hour == 12 && tmv.tm_min == 0 && tmv.tm_mday != last_day) {
-            last_day = tmv.tm_mday;
-            s_kick = true;
-            ESP_LOGI(TAG, "到达 12:00，定时更新规则");
-        }
+    if (!s_sched_ready) {
+        s_sched_ready = true;
+        ESP_LOGI(TAG, "联网完成，规则调度就绪（开机不自动更新）");
+    }
 
-        if (s_kick && !s_busy && boot_done) {
-            s_kick = false;
-            update_run();
-        }
-        vTaskDelay(pdMS_TO_TICKS(5000));
+    /* 每天 12:00 那一分钟 */
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    if (tmv.tm_year > 120 && tmv.tm_hour == 12 && tmv.tm_min == 0 && tmv.tm_mday != s_last_day) {
+        s_last_day = tmv.tm_mday;
+        s_kick = true;
+        ESP_LOGI(TAG, "到达 12:00，定时更新规则");
+    }
+
+    if (!s_kick || s_busy) return;
+    s_kick = false;
+    s_busy = true;          /* 先占住，避免下一 tick 又建一个 */
+
+    /* 栈必须在内部 RAM：更新结束要擦写 flash，禁 cache 期间不能拿 PSRAM 当栈 */
+    if (xTaskCreate(upd_task, "rules_upd", 7168, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "规则更新任务创建失败（内部 RAM 不足）");
+        s_busy = false;
+        s_kick = true;      /* 下一个 tick 再试 */
     }
 }
 
@@ -756,8 +770,14 @@ void rules_sched_start(rules_src_provider_t provider)
 {
     s_src_provider = provider;
 
-    /* 栈必须在内部 RAM：更新结束要擦写 flash，禁 cache 期间不能拿 PSRAM 当栈 */
-    if (xTaskCreate(sched_task, "rules_sched", 10240, NULL, 4, NULL) != pdPASS)
-        ESP_LOGE(TAG, "规则调度任务创建失败（内部 RAM 不足）");
-    ESP_LOGI(TAG, "规则调度已启动，源列表每次更新现取");
+    esp_timer_create_args_t a = {
+        .callback = sched_tick,
+        .name = "rules_tick",
+    };
+    if (esp_timer_create(&a, &s_tick) != ESP_OK ||
+        esp_timer_start_periodic(s_tick, 1000 * 1000ULL) != ESP_OK) {
+        ESP_LOGE(TAG, "规则调度定时器创建失败");
+        return;
+    }
+    ESP_LOGI(TAG, "规则调度已启动（临时任务按需拉起，源列表每次更新现取）");
 }

@@ -116,7 +116,7 @@ esp_err_t dstats_init(void)
         s_dn_cap = (int)(sizeof(s_dn_fb) / sizeof(s_dn_fb[0]));
         memset(s_dn, 0, sizeof(s_dn_fb));
     }
-    ESP_LOGI(TAG, "域名排行表 %d 槽（%s），统计只留累计与排行",
+    ESP_LOGD(TAG, "域名排行表 %d 槽（%s），统计只留累计与排行",
              s_dn_cap, (s_dn == s_dn_fb) ? "内部 SRAM 兜底" : "PSRAM");
 
     /* 累计总数从 NVS 读回：两张卡片重启不清零 */
@@ -128,7 +128,7 @@ esp_err_t dstats_init(void)
     }
     s_tot_saved_q = s_tot_q;
     s_tot_saved_b = s_tot_b;
-    ESP_LOGI(TAG, "累计总数（NVS）：查询 %llu / 拦截 %llu",
+    ESP_LOGD(TAG, "累计总数（NVS）：查询 %llu / 拦截 %llu",
              (unsigned long long)s_tot_q, (unsigned long long)s_tot_b);
 
     s_ready = true;

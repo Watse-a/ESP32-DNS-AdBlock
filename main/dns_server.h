@@ -60,12 +60,20 @@ int dns_client_count(void);
 /* 客户端排行（按查询次数降序）写入 JSON 数组 [{"ip":"x.x.x.x","q":123},...]，返回条数 */
 int dns_client_list(char *buf, size_t cap);
 
+/* 某客户端的最近查询记录（按时间倒序）写成 JSON 数组，返回条数；ip 为空则取全部 */
+int dns_qlog_dump(const char *ip, char *buf, size_t cap);
+void dns_qlog_clear(void);
+
 /* 自定义名单（黑名单强行拦截 / 白名单强行放行），NVS 持久化，各最多 64 条 */
 void dns_custom_init(void);
 int  dns_custom_count(bool black);
 const char *dns_custom_get(bool black, int i);
 esp_err_t dns_custom_add(bool black, const char *domain);
 esp_err_t dns_custom_del(bool black, const char *domain);
+
+/* 整段自定义规则文本（AdGuard Home 风格），原文存 NVS */
+int dns_custom_text_get(char *buf, size_t cap);
+esp_err_t dns_custom_text_set(const char *txt, int *nbl, int *nwl, int *nrx);
 
 #ifdef __cplusplus
 }

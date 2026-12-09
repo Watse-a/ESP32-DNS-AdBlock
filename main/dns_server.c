@@ -16,6 +16,7 @@
 #include <strings.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <time.h>
 #include <regex.h>
 
 #include "freertos/FreeRTOS.h"
@@ -726,7 +727,7 @@ void dns_server_rules_release(void)
         spi_flash_munmap(s_map_h);
         s_map_h = 0;
         s_map = NULL;
-        ESP_LOGI(TAG, "规则映射已释放");
+        ESP_LOGD(TAG, "规则映射已释放");
     }
 }
 
@@ -765,7 +766,7 @@ void dns_server_rules_suspend(void)
         if (s_shadow) heap_caps_free(s_shadow);
         s_shadow = sh;
         s_shadow_len = need;
-        ESP_LOGI(TAG, "旧规则搬进 PSRAM 副本 %u 字节，擦写期间继续拦截", (unsigned)need);
+        ESP_LOGD(TAG, "旧规则搬进 PSRAM 副本 %u 字节，擦写期间继续拦截", (unsigned)need);
     } else {
         s_blk_n = 0;
         s_alw_n = 0;
@@ -1105,8 +1106,8 @@ static bool rx_hit(regex_t *arr, int n, const char *q)
     return false;
 }
 
-/* ---------------- 自定义名单：黑/白各 64 条，NVS 持久化 ---------------- */
-#define CUS_MAX 64
+/* ---------------- 自定义名单：黑/白各 512 条，NVS 持久化 ---------------- */
+#define CUS_MAX 512
 #define CUS_LEN 64
 
 /* 黑白名单常驻 PSRAM，省 8KB 内部 SRAM；分配失败才退回很小的静态兜底 */
@@ -1119,11 +1120,14 @@ static char s_cus_wl_fb[CUS_FB_MAX][CUS_LEN];
 static int  s_cus_wl_n = 0;
 static int  s_cus_cap = CUS_MAX;
 static portMUX_TYPE s_cus_mux = portMUX_INITIALIZER_UNLOCKED;
-/* 加载和保存不会同时发生，共用一块搬运缓冲，省 4KB 内部 RAM */
-static char s_cus_scratch[CUS_MAX * CUS_LEN];
+/* 加载和保存不会同时发生，共用一块搬运缓冲；512 条 × 64B = 32KB，放 PSRAM，
+   分配失败才退回 256 字节静态兜底（此时 cap 已降到 CUS_FB_MAX） */
+static char *s_cus_scratch = NULL;
+static char  s_cus_scratch_fb[CUS_FB_MAX * CUS_LEN];
 
 static void cus_alloc(void)
 {
+    size_t f0 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     if (!s_cus_bl)
         s_cus_bl = heap_caps_calloc(CUS_MAX, CUS_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_cus_bl) s_cus_bl = s_cus_bl_fb;
@@ -1132,7 +1136,16 @@ static void cus_alloc(void)
         s_cus_wl = heap_caps_calloc(CUS_MAX, CUS_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_cus_wl) s_cus_wl = s_cus_wl_fb;
 
-    s_cus_cap = (s_cus_bl == s_cus_bl_fb || s_cus_wl == s_cus_wl_fb) ? CUS_FB_MAX : CUS_MAX;
+    if (!s_cus_scratch)
+        s_cus_scratch = heap_caps_malloc(CUS_MAX * CUS_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_cus_scratch) s_cus_scratch = s_cus_scratch_fb;
+
+    s_cus_cap = (s_cus_bl == s_cus_bl_fb || s_cus_wl == s_cus_wl_fb ||
+                 s_cus_scratch == s_cus_scratch_fb) ? CUS_FB_MAX : CUS_MAX;
+    ESP_LOGD(TAG, "名单缓冲 bl=%p wl=%p sc=%p cap=%d 内部RAM %u→%u KB",
+             s_cus_bl, s_cus_wl, s_cus_scratch, s_cus_cap,
+             (unsigned)(f0 / 1024),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
 }
 
 static void cus_load(void)
@@ -1142,7 +1155,7 @@ static void cus_load(void)
     if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
     for (int k = 0; k < 2; k++) {
         bool black = (k == 0);
-        size_t len = sizeof(s_cus_scratch);
+        size_t len = CUS_MAX * CUS_LEN;
         if (nvs_get_blob(h, black ? "s_bl" : "s_wl", s_cus_scratch, &len) != ESP_OK) continue;
         char (*arr)[CUS_LEN] = black ? s_cus_bl : s_cus_wl;
         int n = 0, i = 0;
@@ -1169,7 +1182,7 @@ static esp_err_t cus_save(bool black)
     int cnt = black ? s_cus_bl_n : s_cus_wl_n;
     int n = 0;
     for (int i = 0; i < cnt; i++)
-        n += snprintf(s_cus_scratch + n, sizeof(s_cus_scratch) - (size_t)n, "%s%s", i ? "\n" : "", arr[i]);
+        n += snprintf(s_cus_scratch + n, (size_t)(CUS_MAX * CUS_LEN - n), "%s%s", i ? "\n" : "", arr[i]);
 
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return ESP_FAIL;
@@ -1177,6 +1190,288 @@ static esp_err_t cus_save(bool black)
     if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
     return e;
+}
+
+/* ---------------- 自定义规则文本 ----------------
+   整段原文存 NVS，解析成 拦截名单 / 放行名单 / 自定义正则 三部分。
+   写法与 AdGuard Home 自定义过滤规则一致：
+     ||example.org^         拦截 example.org 及其子域
+     @@||example.org^       放行
+     127.0.0.1 example.org  hosts 写法，按拦截处理
+     ! 说明 / # 说明        注释，忽略
+     /regex/  @@/regex/     拦截 / 放行正则（ERE，最多各 16 条）
+   末尾 $important 之类修饰忽略：自定义规则本来就排在最前。 */
+#define CUS_RX_MAX 16
+#define CUS_RX_LEN 128
+#define CUS_TXT_CAP 16384
+#define CUS_TXT_KEY "cus_txt"
+
+static regex_t *s_cus_rx_blk = NULL, *s_cus_rx_alw = NULL;
+static int s_cus_rx_bn = 0, s_cus_rx_an = 0;
+
+/* 返回 0 忽略 / 1 域名规则 / 2 正则规则；*allow=1 表示放行 */
+static int parse_rule_line(char *s, int *allow, char *dom, size_t dcap,
+                           char *rx, size_t rcap)
+{
+    *allow = 0;
+    if (dom) dom[0] = '\0';
+    if (rx)  rx[0] = '\0';
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\r') s++;
+    if (!*s) return 0;
+    if (*s == '!' || *s == '#') return 0;                      /* 注释 */
+    if (s[0] == '@' && s[1] == '@') {
+        *allow = 1;
+        s += 2;
+        while (*s == ' ' || *s == '\t') s++;
+    }
+    if (!*s) return 0;
+
+    if (*s == '/') {                                           /* /正则/ */
+        char *e = strrchr(s + 1, '/');
+        if (!e || e == s + 1) return 0;
+        *e = '\0';
+        if (rx && rcap) snprintf(rx, rcap, "%s", s + 1);
+        return 2;
+    }
+
+    /* hosts 写法：前半是 IP，后半是域名；没有空格就整行当域名 */
+    char *sp = s;
+    while (*sp && *sp != ' ' && *sp != '\t') sp++;
+    char *d = s;
+    if (*sp) {
+        d = sp;
+        while (*d == ' ' || *d == '\t') d++;
+    }
+    if (d[0] == '|' && d[1] == '|') d += 2;
+    char *c = strchr(d, '^');   if (c) *c = '\0';
+    char *m = strchr(d, '$');   if (m) *m = '\0';
+    char *q = strchr(d, '/');   if (q) *q = '\0';
+    size_t l = strlen(d);
+    while (l && d[l - 1] == '.') d[--l] = '\0';
+    if (!l || l >= dcap || !strchr(d, '.')) return 0;          /* 不像域名 */
+    for (size_t i = 0; i < l; i++) {
+        char ch = d[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_'))
+            return 0;
+    }
+    for (size_t i = 0; i < l; i++) dom[i] = (char)tolower((unsigned char)d[i]);
+    dom[l] = '\0';
+    return 1;
+}
+
+static int cus_txt_raw_read(char *buf, size_t cap)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return -1;
+    size_t len = cap - 1;
+    esp_err_t e = nvs_get_blob(h, CUS_TXT_KEY, buf, &len);
+    nvs_close(h);
+    if (e != ESP_OK) return -1;
+    if (len >= cap) len = cap - 1;
+    buf[len] = '\0';
+    return (int)len;
+}
+
+/* 解析整段文本并生效；persist=true 时把名单、文本一起写回 NVS */
+static esp_err_t cus_apply(const char *txt, bool persist,
+                           int *nbl, int *nwl, int *nrx)
+{
+    if (!txt) txt = "";
+    cus_alloc();
+
+    char (*tbl)[CUS_LEN] = heap_caps_calloc(CUS_MAX, CUS_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char (*twl)[CUS_LEN] = heap_caps_calloc(CUS_MAX, CUS_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char *pb = heap_caps_calloc(CUS_RX_MAX, CUS_RX_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char *pa = heap_caps_calloc(CUS_RX_MAX, CUS_RX_LEN, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tbl || !twl || !pb || !pa) {
+        if (tbl) free(tbl);
+        if (twl) free(twl);
+        if (pb)  free(pb);
+        if (pa)  free(pa);
+        return ESP_ERR_NO_MEM;
+    }
+
+    int nb = 0, nw = 0, rb = 0, ra = 0;
+    char line[CUS_RX_LEN * 2], dom[CUS_LEN], rx[CUS_RX_LEN];
+    int allow = 0;
+    const char *p = txt;
+    while (p && *p) {
+        const char *nl = strchr(p, '\n');
+        size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+        if (ll >= sizeof(line)) ll = sizeof(line) - 1;
+        memcpy(line, p, ll);
+        line[ll] = '\0';
+        int k = parse_rule_line(line, &allow, dom, sizeof(dom), rx, sizeof(rx));
+        if (k == 1) {
+            char (*tgt)[CUS_LEN] = allow ? twl : tbl;
+            int *cnt = allow ? &nw : &nb;
+            int dup = 0;
+            for (int i = 0; i < *cnt; i++)
+                if (strcasecmp(tgt[i], dom) == 0) { dup = 1; break; }
+            if (!dup && *cnt < s_cus_cap) {
+                snprintf(tgt[*cnt], CUS_LEN, "%s", dom);
+                (*cnt)++;
+            }
+        } else if (k == 2) {
+            if (allow && ra < CUS_RX_MAX) {
+                snprintf(pa + ra * CUS_RX_LEN, CUS_RX_LEN, "%s", rx);
+                ra++;
+            } else if (!allow && rb < CUS_RX_MAX) {
+                snprintf(pb + rb * CUS_RX_LEN, CUS_RX_LEN, "%s", rx);
+                rb++;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    taskENTER_CRITICAL(&s_cus_mux);
+    for (int i = 0; i < nb; i++) memcpy(s_cus_bl[i], tbl[i], CUS_LEN);
+    s_cus_bl_n = nb;
+    for (int i = 0; i < nw; i++) memcpy(s_cus_wl[i], twl[i], CUS_LEN);
+    s_cus_wl_n = nw;
+    taskEXIT_CRITICAL(&s_cus_mux);
+
+    if (!s_cus_rx_blk)
+        s_cus_rx_blk = heap_caps_calloc(CUS_RX_MAX, sizeof(regex_t),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_cus_rx_alw)
+        s_cus_rx_alw = heap_caps_calloc(CUS_RX_MAX, sizeof(regex_t),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    int nrb = 0, nra = 0;
+    if (s_cus_rx_blk && s_cus_rx_alw) {
+        for (int i = 0; i < s_cus_rx_bn; i++) regfree(&s_cus_rx_blk[i]);
+        for (int i = 0; i < s_cus_rx_an; i++) regfree(&s_cus_rx_alw[i]);
+        s_cus_rx_bn = s_cus_rx_an = 0;
+        for (int i = 0; i < rb; i++)
+            if (regcomp(&s_cus_rx_blk[s_cus_rx_bn], pb + i * CUS_RX_LEN,
+                        REG_EXTENDED | REG_ICASE | REG_NOSUB) == 0) s_cus_rx_bn++;
+        for (int i = 0; i < ra; i++)
+            if (regcomp(&s_cus_rx_alw[s_cus_rx_an], pa + i * CUS_RX_LEN,
+                        REG_EXTENDED | REG_ICASE | REG_NOSUB) == 0) s_cus_rx_an++;
+        nrb = s_cus_rx_bn;
+        nra = s_cus_rx_an;
+    }
+
+    if (persist) {
+        cus_save(true);
+        cus_save(false);
+        nvs_handle_t h;
+        if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_blob(h, CUS_TXT_KEY, txt, strlen(txt));
+            nvs_commit(h);
+            nvs_close(h);
+        }
+    }
+
+    free(tbl); free(twl); free(pb); free(pa);
+    if (nbl) *nbl = nb;
+    if (nwl) *nwl = nw;
+    if (nrx) *nrx = nrb + nra;
+    return ESP_OK;
+}
+
+/* 取整段规则文本；没存过就按当前名单生成一份标准写法 */
+int dns_custom_text_get(char *buf, size_t cap)
+{
+    if (!buf || cap < 4) return 0;
+    int n = cus_txt_raw_read(buf, cap);
+    if (n >= 0) return n;
+
+    size_t used = 0;
+    buf[0] = '\0';
+    taskENTER_CRITICAL(&s_cus_mux);
+    for (int i = 0; i < s_cus_bl_n; i++) {
+        int w = snprintf(buf + used, cap - used, "||%s^\n", s_cus_bl[i]);
+        if (w <= 0 || (size_t)w >= cap - used) { used = cap - 1; break; }
+        used += (size_t)w;
+    }
+    if (used < cap - 1)
+        for (int i = 0; i < s_cus_wl_n; i++) {
+            int w = snprintf(buf + used, cap - used, "@@||%s^\n", s_cus_wl[i]);
+            if (w <= 0 || (size_t)w >= cap - used) { used = cap - 1; break; }
+            used += (size_t)w;
+        }
+    taskEXIT_CRITICAL(&s_cus_mux);
+    buf[used] = '\0';
+    return (int)used;
+}
+
+esp_err_t dns_custom_text_set(const char *txt, int *nbl, int *nwl, int *nrx)
+{
+    esp_err_t e = cus_apply(txt, true, nbl, nwl, nrx);
+    if (e == ESP_OK)
+        ESP_LOGI(TAG, "自定义规则已保存：拦截 %d / 放行 %d / 正则 %d",
+                 nbl ? *nbl : 0, nwl ? *nwl : 0, nrx ? *nrx : 0);
+    return e;
+}
+
+/* 单条增删时，把已经存下来的整段文本同步一下，别让文本页看到旧内容 */
+static void cus_txt_sync(bool black, const char *domain, bool add)
+{
+    char *buf = heap_caps_malloc(CUS_TXT_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = heap_caps_malloc(CUS_TXT_CAP, MALLOC_CAP_8BIT);
+    if (!buf) return;
+    if (cus_txt_raw_read(buf, CUS_TXT_CAP) < 0) { free(buf); return; }
+
+    char line[CUS_RX_LEN * 2], dom[CUS_LEN], rx[CUS_RX_LEN];
+    int allow = 0;
+
+    if (add) {
+        bool has = false;
+        const char *p = buf;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+            if (ll >= sizeof(line)) ll = sizeof(line) - 1;
+            memcpy(line, p, ll);
+            line[ll] = '\0';
+            if (parse_rule_line(line, &allow, dom, sizeof(dom), rx, sizeof(rx)) == 1 &&
+                allow == (black ? 0 : 1) && strcasecmp(dom, domain) == 0) { has = true; break; }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        if (!has) {
+            size_t used = strlen(buf);
+            if (used && buf[used - 1] != '\n' && used + 1 < CUS_TXT_CAP) buf[used++] = '\n';
+            if (used + strlen(domain) + 8 < CUS_TXT_CAP) {
+                used += (size_t)snprintf(buf + used, CUS_TXT_CAP - used, "%s||%s^\n",
+                                         black ? "" : "@@", domain);
+                buf[used] = '\0';
+            }
+        }
+    } else {
+        char *w = buf, *p = buf;
+        while (*p) {
+            char *nl = strchr(p, '\n');
+            char *end = nl ? nl : p + strlen(p);
+            size_t ll = (size_t)(end - p);
+            size_t cp = ll < sizeof(line) - 1 ? ll : sizeof(line) - 1;
+            memcpy(line, p, cp);
+            line[cp] = '\0';
+            int k = parse_rule_line(line, &allow, dom, sizeof(dom), rx, sizeof(rx));
+            bool drop = (k == 1 && allow == (black ? 0 : 1) &&
+                         strcasecmp(dom, domain) == 0);
+            if (!drop) {
+                memmove(w, p, ll);
+                w += ll;
+                *w++ = '\n';
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        *w = '\0';
+    }
+
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_blob(h, CUS_TXT_KEY, buf, strlen(buf));
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    free(buf);
 }
 
 /* 自身或任意子域命中 */
@@ -1192,7 +1487,17 @@ static bool cus_hit(char (*arr)[CUS_LEN], int n, const char *q)
     return false;
 }
 
-void dns_custom_init(void) { cus_load(); }
+void dns_custom_init(void)
+{
+    cus_load();
+    /* 开机把整段文本再解析一遍，恢复自定义正则（名单本来已从 NVS 载入） */
+    char *buf = heap_caps_malloc(CUS_TXT_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = heap_caps_malloc(CUS_TXT_CAP, MALLOC_CAP_8BIT);
+    if (buf) {
+        if (cus_txt_raw_read(buf, CUS_TXT_CAP) >= 0) cus_apply(buf, false, NULL, NULL, NULL);
+        free(buf);
+    }
+}
 
 int dns_custom_count(bool black)
 {
@@ -1229,7 +1534,11 @@ esp_err_t dns_custom_add(bool black, const char *domain)
         }
     }
     taskEXIT_CRITICAL(&s_cus_mux);
-    if (r == ESP_OK) return cus_save(black);
+    if (r == ESP_OK) {
+        esp_err_t s = cus_save(black);
+        cus_txt_sync(black, domain, true);
+        return s;
+    }
     return r;
 }
 
@@ -1248,7 +1557,10 @@ esp_err_t dns_custom_del(bool black, const char *domain)
         }
     }
     taskEXIT_CRITICAL(&s_cus_mux);
-    if (r == ESP_OK) r = cus_save(black);
+    if (r == ESP_OK) {
+        r = cus_save(black);
+        cus_txt_sync(black, domain, false);
+    }
     return r;
 }
 
@@ -1262,6 +1574,7 @@ static int rules_match(const char *q, uint32_t *ip, uint16_t qt)
     rule_lock();
     if (ip) *ip = 0;
     if (cus_hit(s_cus_wl, s_cus_wl_n, q)) { ret = 1; goto out; }
+    if (s_cus_rx_an && rx_hit(s_cus_rx_alw, s_cus_rx_an, q)) { ret = 1; goto out; }
     if (prefix_hit(s_pre_alw, s_pre_alw_n, q, qt)) { ret = 1; goto out; }
     /* important 白名单 > important 黑名单 > 普通白名单 > 普通黑名单 */
     if (suffix_hit(s_imp_alw, s_imp_alw_n, q, qt)) { ret = 1; goto out; }
@@ -1273,6 +1586,7 @@ static int rules_match(const char *q, uint32_t *ip, uint16_t qt)
     if (suffix_hit(s_alw, s_alw_n, q, qt)) { ret = 1; goto out; }
     if (rx_hit(s_rx_alw, s_rx_alw_n, q)) { ret = 1; goto out; }
     if (cus_hit(s_cus_bl, s_cus_bl_n, q)) { ret = 2; goto out; }
+    if (s_cus_rx_bn && rx_hit(s_cus_rx_blk, s_cus_rx_bn, q)) { ret = 2; goto out; }
     if (prefix_hit(s_pre, s_pre_n, q, qt)) { ret = 2; goto out; }
     if ((hit = suffix_find(s_blk, s_blk_n, q, qt)) != NULL) {
         found_ip = ipmap_get(hit);
@@ -1412,6 +1726,111 @@ int dns_client_list(char *buf, size_t cap)
         used += (size_t)m;
         cnt++;
     }
+    buf[used] = '\0';
+    return cnt;
+}
+
+/* ---------------- 客户端查询记录：全局环形缓冲 512 条，PSRAM ----------------
+   后台点客户端 IP 时按源 IP 过滤取最近记录。每条 84B，512 条约 42KB PSRAM。 */
+#define QLOG_N   512
+#define QLOG_LEN 72
+#define QLOG_UP  40
+
+typedef struct {
+    uint32_t ip;                 /* 网络字节序，0 = 空槽 */
+    uint32_t ts;                 /* epoch 秒 */
+    uint8_t  blocked;
+    char     name[QLOG_LEN];
+    char     up[QLOG_UP];        /* 实际使用的上游，rule / cache / tls://x / udp://x */
+} qrec_t;
+
+static qrec_t *s_qlog = NULL;
+static int s_qlog_head = 0;      /* 下一个要写的位置 */
+static portMUX_TYPE s_qlog_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void qlog_alloc(void)
+{
+    size_t f0 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if (!s_qlog)
+        s_qlog = heap_caps_calloc(QLOG_N, sizeof(qrec_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ESP_LOGD(TAG, "查询记录缓冲 %p（%u 条）内部RAM %u→%u KB",
+             s_qlog, (unsigned)QLOG_N,
+             (unsigned)(f0 / 1024),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+}
+
+static void qlog_add(uint32_t ip, const char *q, int blocked, const char *up)
+{
+    if (!s_qlog || !q || !q[0]) return;
+    uint32_t now = (uint32_t)time(NULL);
+    portENTER_CRITICAL(&s_qlog_mux);
+    qrec_t *r = &s_qlog[s_qlog_head];
+    r->ip = ip;
+    r->ts = now;
+    r->blocked = blocked ? 1 : 0;
+    size_t l = strlen(q);
+    if (l > QLOG_LEN - 1) l = QLOG_LEN - 1;
+    memcpy(r->name, q, l);
+    r->name[l] = '\0';
+    const char *u = (up && up[0]) ? up : "-";
+    size_t ul = strlen(u);
+    if (ul > QLOG_UP - 1) ul = QLOG_UP - 1;
+    memcpy(r->up, u, ul);
+    r->up[ul] = '\0';
+    s_qlog_head = (s_qlog_head + 1) % QLOG_N;
+    portEXIT_CRITICAL(&s_qlog_mux);
+}
+
+void dns_qlog_clear(void)
+{
+    if (!s_qlog) return;
+    portENTER_CRITICAL(&s_qlog_mux);
+    memset(s_qlog, 0, sizeof(qrec_t) * QLOG_N);
+    s_qlog_head = 0;
+    portEXIT_CRITICAL(&s_qlog_mux);
+}
+
+/* 取某 IP 最近记录（时间倒序）写成 JSON：[{"t":1733,"d":"a.com","b":1},...]
+   ip 为空则返回全部客户端最近记录 */
+int dns_qlog_dump(const char *ip, char *buf, size_t cap)
+{
+    if (!buf || cap < 2) return 0;
+    buf[0] = '\0';
+    if (!s_qlog) return 0;
+
+    uint32_t want = ip && ip[0] ? inet_addr(ip) : 0;
+    const int MAXOUT = 60;
+    qrec_t *tmp = heap_caps_malloc(sizeof(qrec_t) * (size_t)MAXOUT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tmp) tmp = malloc(sizeof(qrec_t) * (size_t)MAXOUT);
+    if (!tmp) return 0;
+
+    int n = 0;
+    portENTER_CRITICAL(&s_qlog_mux);
+    for (int k = 1; k <= QLOG_N && n < MAXOUT; k++) {
+        int i = (s_qlog_head - k + QLOG_N * 2) % QLOG_N;
+        const qrec_t *r = &s_qlog[i];
+        if (!r->ip) break;                       /* 撞到未写过的槽，说明到底了 */
+        if (want && r->ip != want) continue;
+        tmp[n++] = *r;
+    }
+    portEXIT_CRITICAL(&s_qlog_mux);
+
+    size_t used = 0;
+    int cnt = 0;
+    for (int k = 0; k < n; k++) {
+        struct in_addr a;
+        a.s_addr = tmp[k].ip;
+        char one[QLOG_LEN + QLOG_UP + 100];
+        int m = snprintf(one, sizeof(one), "%s{\"t\":%lu,\"ip\":\"%s\",\"d\":\"%s\",\"b\":%d,\"u\":\"%s\"}",
+                         cnt ? "," : "", (unsigned long)tmp[k].ts, inet_ntoa(a),
+                         tmp[k].name, tmp[k].blocked, tmp[k].up);
+        if (m <= 0 || (size_t)m >= sizeof(one)) continue;
+        if (used + (size_t)m + 2 >= cap) break;
+        memcpy(buf + used, one, (size_t)m);
+        used += (size_t)m;
+        cnt++;
+    }
+    free(tmp);
     buf[used] = '\0';
     return cnt;
 }
@@ -1605,13 +2024,14 @@ void dns_cache_clear(void)
     s_dc_hit = 0;
     s_dc_miss = 0;
     if (s_cache_mux) xSemaphoreGive(s_cache_mux);
-    ESP_LOGI(TAG, "DNS 缓存已清空");
+    ESP_LOGD(TAG, "DNS 缓存已清空");
 }
 
 /* 清客户端排行（不影响已建立的连接） */
 void dns_client_clear(void)
 {
     memset(s_cli, 0, sizeof(s_cli));
+    dns_qlog_clear();
 }
 
 /* ---------------- 上游 ---------------- */
@@ -2038,7 +2458,7 @@ static void up_resolve(const char *host, int port)
         return;
     }
     dot_ips_save();
-    ESP_LOGI(TAG, "上游 %s 解析到 %d 个地址：%s %s %s %s", host, s_up_ipn,
+    ESP_LOGD(TAG, "上游 %s 解析到 %d 个地址：%s %s %s %s", host, s_up_ipn,
              s_up_ips[0], s_up_ipn > 1 ? s_up_ips[1] : "",
              s_up_ipn > 2 ? s_up_ips[2] : "", s_up_ipn > 3 ? s_up_ips[3] : "");
 }
@@ -2257,7 +2677,7 @@ static void dot_ips_load(void)
     s_up_host[hl] = '\0';
     s_up_port = port;
     s_up_ipn = n;
-    ESP_LOGI(TAG, "地址表从 NVS 恢复：%d 个", n);
+    ESP_LOGD(TAG, "地址表从 NVS 恢复：%d 个", n);
 }
 
 /* 对第 idx 个地址做一次 TLS 握手。psram=true 时整条连接的缓冲都分配在 PSRAM。
@@ -2296,7 +2716,7 @@ static esp_tls_t *dot_link(int idx, const char *host, int port, bool is_ip, bool
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sv, sizeof(sv));
     }
     up_note_ok(idx, 0);
-    ESP_LOGI(TAG, "DoT 已连上 %s(%s):%d (%s)", host, s_up_ips[idx], port,
+    ESP_LOGD(TAG, "DoT 已连上 %s(%s):%d (%s)", host, s_up_ips[idx], port,
              psram ? "PSRAM" : "SRAM");
     return t;
 }
@@ -2656,7 +3076,7 @@ static void up_multi_resolve(const char *host, int port)
     s_pm_port = port;
     s_pm_at = now;
     if (s_pm_n > 0) {
-        ESP_LOGI(TAG, "明文上游 %s 解析到 %d 个地址，并发查询", host, s_pm_n);
+        ESP_LOGD(TAG, "明文上游 %s 解析到 %d 个地址，并发查询", host, s_pm_n);
     } else {
         ESP_LOGW(TAG, "明文上游 %s 没解析到地址", host);
     }
@@ -2750,8 +3170,10 @@ static int udp_query_multi(const char *host, int port, const uint8_t *q, int qle
     return ret;
 }
 
-static int forward_query(const uint8_t *q, int qlen, uint8_t *resp, int cap)
+static int forward_query(const uint8_t *q, int qlen, uint8_t *resp, int cap,
+                         char *up, size_t upc)
 {
+    if (up && upc) up[0] = '\0';
     up_t u;
     if (upstream_get(&u)) {
         if (u.tls) {
@@ -2762,27 +3184,52 @@ static int forward_query(const uint8_t *q, int qlen, uint8_t *resp, int cap)
                 int p = 53;
                 boot_target(h, sizeof(h), &p);
                 int r = udp_query(h, p, q, qlen, resp, cap);
-                if (r > 0) return r;
+                if (r > 0) {
+                    if (up && upc) snprintf(up, upc, "udp://%s", h);
+                    return r;
+                }
             }
             int r = dot_query(u.host, u.port, q, qlen, resp, cap);
-            if (r > 0) return r;
+            if (r > 0) {
+                if (up && upc) {
+                    if (s_dot_ip[0]) snprintf(up, upc, "tls://%s", s_dot_ip);
+                    else            snprintf(up, upc, "tls://%s", u.host);
+                }
+                return r;
+            }
             ESP_LOGW(TAG, "DoT %s:%d 未通，本次改用解析 DNS", u.host, u.port);
+            char h[96];
+            int p = 53;
+            boot_target(h, sizeof(h), &p);
+            r = udp_query(h, p, q, qlen, resp, cap);
+            if (r > 0) {
+                if (up && upc) snprintf(up, upc, "udp://%s", h);
+                return r;
+            }
+            return -1;
         } else {
             struct in_addr ia;
             if (inet_aton(u.host, &ia) != 0) {
-                return udp_query(u.host, u.port, q, qlen, resp, cap);
+                int r = udp_query(u.host, u.port, q, qlen, resp, cap);
+                if (r > 0 && up && upc) snprintf(up, upc, "udp://%s", u.host);
+                return r;
             }
             /* 明文域名：全部 A 记录并发，取最快回来的。
                多路里已经包含公共 DNS 的兜底波次，失败就不再串行重试（否则客户端必超 3 秒） */
             int r = udp_query_multi(u.host, u.port, q, qlen, resp, cap);
-            if (r > 0) return r;
+            if (r > 0) {
+                if (up && upc) snprintf(up, upc, "udp://%s", u.host);
+                return r;
+            }
             return -1;
         }
     }
     char host[96];
     int port = 53;
     boot_target(host, sizeof(host), &port);
-    return udp_query(host, port, q, qlen, resp, cap);
+    int r = udp_query(host, port, q, qlen, resp, cap);
+    if (r > 0 && up && upc) snprintf(up, upc, "udp://%s", host);
+    return r;
 }
 
 /* ---------------- 主循环 ---------------- */
@@ -2800,6 +3247,7 @@ typedef struct {
     uint8_t pkt[MAXPKT];
     uint8_t resp[MAXPKT];      /* worker 填好，主循环统一从 53 端口发出 */
     int out;
+    char up[QLOG_UP];          /* 本次实际使用的上游，回报给查询记录 */
 } dns_job_t;
 
 static dns_job_t        *s_jobs = NULL;
@@ -2808,8 +3256,10 @@ static QueueHandle_t     s_job_free_q = NULL;
 static QueueHandle_t     s_reply_q = NULL;
 static SemaphoreHandle_t s_stats_mux = NULL;
 
-static void stats_log(const char *qname, int kind)
+static void stats_log(uint32_t ip, const char *qname, int kind, const char *up)
 {
+    /* 顺带把这条查询记进客户端查询记录（后台按 IP 查看，含上游） */
+    qlog_add(ip, qname, (kind & STATS_KIND_BLOCK) ? 1 : 0, up);
     if (s_stats_mux) xSemaphoreTake(s_stats_mux, portMAX_DELAY);
     dstats_log(qname, kind);
     if (s_stats_mux) xSemaphoreGive(s_stats_mux);
@@ -2878,18 +3328,19 @@ static void dns_worker(void *arg)
         if (idx < 0 || idx >= DNS_JOB_N || !s_jobs) continue;
         dns_job_t *j = &s_jobs[idx];
 
-        int out = forward_query(j->pkt, j->len, j->resp, sizeof(j->resp));
+        int out = forward_query(j->pkt, j->len, j->resp, sizeof(j->resp), j->up, sizeof(j->up));
         j->out = out;
         if (out > 0) {
             if (j->qtype > 0) cache_put(j->resp, out, j->qname, j->qtype, j->qe);
-            stats_log(j->qname, STATS_KIND_NORMAL |
-                      (resp_null_a(j->resp, out) ? STATS_KIND_UPBLOCK : 0));
+            stats_log(j->from.sin_addr.s_addr, j->qname, STATS_KIND_NORMAL |
+                      (resp_null_a(j->resp, out) ? STATS_KIND_UPBLOCK : 0), j->up);
         } else {
             if (s_stats_mux) xSemaphoreTake(s_stats_mux, portMAX_DELAY);
             s_up_fail++;
             if (s_stats_mux) xSemaphoreGive(s_stats_mux);
             /* 上游无应答照旧计入拦截，同时单独进无应答排行 */
-            stats_log(j->qname, STATS_KIND_BLOCK | STATS_KIND_FAIL);
+            stats_log(j->from.sin_addr.s_addr, j->qname, STATS_KIND_BLOCK | STATS_KIND_FAIL,
+                      j->up[0] ? j->up : "上游无应答");
             ESP_LOGW(TAG, "上游无应答 %s（计入拦截）", j->qname);
         }
         /* 回包交给主循环，统一用 53 端口发，避免源端口不对被客户端丢弃 */
@@ -2948,13 +3399,13 @@ static void dns_task(void *arg)
                     if (act == 2) {
                         out = build_block_reply(req, r, resp, sizeof(resp), hip);
                         /* 规则命中一律算拦截，构造失败也是"挡住了没给结果" */
-                        stats_log(qname, STATS_KIND_BLOCK);
+                        stats_log(from.sin_addr.s_addr, qname, STATS_KIND_BLOCK, "本地规则");
                         if (out <= 0) ESP_LOGW(TAG, "拦截应答构造失败 %s", qname);
                     } else if (qtype > 0) {
                         out = cache_get(req, r, qname, qtype, resp, sizeof(resp));
                         if (out > 0)
-                            stats_log(qname, STATS_KIND_NORMAL |
-                                      (resp_null_a(resp, out) ? STATS_KIND_UPBLOCK : 0));
+                            stats_log(from.sin_addr.s_addr, qname, STATS_KIND_NORMAL |
+                                      (resp_null_a(resp, out) ? STATS_KIND_UPBLOCK : 0), "缓存");
                     }
                     if (out > 0) {
                         sendto(sock, resp, (size_t)out, 0, (struct sockaddr *)&from, fl);
@@ -2979,15 +3430,17 @@ static void dns_task(void *arg)
                         }
 
                         /* 任务池满：同步兜底 */
-                        out = forward_query(req, r, resp, sizeof(resp));
+                        char up_tmp[QLOG_UP];
+                        out = forward_query(req, r, resp, sizeof(resp), up_tmp, sizeof(up_tmp));
                         if (out > 0) {
                             if (qtype > 0) cache_put(resp, out, qname, qtype, qe);
-                            stats_log(qname, STATS_KIND_NORMAL |
-                                      (resp_null_a(resp, out) ? STATS_KIND_UPBLOCK : 0));
+                            stats_log(from.sin_addr.s_addr, qname, STATS_KIND_NORMAL |
+                                      (resp_null_a(resp, out) ? STATS_KIND_UPBLOCK : 0), up_tmp);
                             sendto(sock, resp, (size_t)out, 0, (struct sockaddr *)&from, fl);
                         } else {
                             s_up_fail++;
-                            stats_log(qname, STATS_KIND_BLOCK | STATS_KIND_FAIL);
+                            stats_log(from.sin_addr.s_addr, qname, STATS_KIND_BLOCK | STATS_KIND_FAIL,
+                                      up_tmp[0] ? up_tmp : "上游无应答");
                             ESP_LOGW(TAG, "上游无应答 %s（计入拦截）", qname);
                         }
                     }
@@ -3037,9 +3490,14 @@ static bool tcp_send_all(int fd, const uint8_t *b, int n)
     return true;
 }
 
+typedef struct { int fd; uint32_t ip; } tcp_conn_arg_t;
+
 static void dns_tcp_conn(void *arg)
 {
-    int fd = (int)(intptr_t)arg;
+    tcp_conn_arg_t *ca = (tcp_conn_arg_t *)arg;
+    int fd = ca->fd;
+    uint32_t peer = ca->ip;
+    free(ca);
     uint8_t *req  = heap_caps_malloc(MAXPKT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *resp = heap_caps_malloc(MAXPKT, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!req)  req  = heap_caps_malloc(MAXPKT, MALLOC_CAP_8BIT);
@@ -3065,22 +3523,24 @@ static void dns_tcp_conn(void *arg)
             if (s_protect) act = rules_match(qname, &hip, (uint16_t)qtype);
             if (act == 2) {
                 out = build_block_reply(req, rlen, resp, MAXPKT, hip);
-                stats_log(qname, STATS_KIND_BLOCK);
+                stats_log(peer, qname, STATS_KIND_BLOCK, "本地规则");
             } else if (qtype > 0) {
                 out = cache_get(req, rlen, qname, qtype, resp, MAXPKT);
                 if (out > 0)
-                    stats_log(qname, STATS_KIND_NORMAL |
-                              (resp_null_a(resp, out) ? STATS_KIND_UPBLOCK : 0));
+                    stats_log(peer, qname, STATS_KIND_NORMAL |
+                              (resp_null_a(resp, out) ? STATS_KIND_UPBLOCK : 0), "缓存");
             }
             if (out <= 0) {
-                out = forward_query(req, rlen, resp, MAXPKT);
+                char up_tmp[QLOG_UP];
+                out = forward_query(req, rlen, resp, MAXPKT, up_tmp, sizeof(up_tmp));
                 if (out > 0) {
                     if (qtype > 0) cache_put(resp, out, qname, qtype, qe);
-                    stats_log(qname, STATS_KIND_NORMAL |
-                              (resp_null_a(resp, out) ? STATS_KIND_UPBLOCK : 0));
+                    stats_log(peer, qname, STATS_KIND_NORMAL |
+                              (resp_null_a(resp, out) ? STATS_KIND_UPBLOCK : 0), up_tmp);
                 } else {
                     s_up_fail++;
-                    stats_log(qname, STATS_KIND_BLOCK | STATS_KIND_FAIL);
+                    stats_log(peer, qname, STATS_KIND_BLOCK | STATS_KIND_FAIL,
+                              up_tmp[0] ? up_tmp : "上游无应答");
                 }
             }
         }
@@ -3124,7 +3584,12 @@ static void dns_tcp_task(void *arg)
         if (fd < 0) { vTaskDelay(pdMS_TO_TICKS(30)); continue; }
         cli_touch(from.sin_addr.s_addr);
         if (!s_tcp_sem || xSemaphoreTake(s_tcp_sem, 0) != pdPASS) { close(fd); continue; }
-        if (xTaskCreate(dns_tcp_conn, "dns_tcp_c", 5120, (void *)(intptr_t)fd, 4, NULL) != pdPASS) {
+        tcp_conn_arg_t *ca = malloc(sizeof(*ca));
+        if (!ca) { close(fd); xSemaphoreGive(s_tcp_sem); continue; }
+        ca->fd = fd;
+        ca->ip = from.sin_addr.s_addr;
+        if (xTaskCreate(dns_tcp_conn, "dns_tcp_c", 5120, ca, 4, NULL) != pdPASS) {
+            free(ca);
             close(fd);
             xSemaphoreGive(s_tcp_sem);
         }
@@ -3168,7 +3633,7 @@ static void dot_warm_task(void *arg)
             }
         }
         if (ok) {
-            ESP_LOGI(TAG, "上游预热完成（第 %d 轮，真实查询通过）", i + 1);
+            ESP_LOGD(TAG, "上游预热完成（第 %d 轮，真实查询通过）", i + 1);
             break;
         }
     }
@@ -3259,7 +3724,7 @@ static void dot_warm_task(void *arg)
                     s_dot_last = now;
                     snprintf(s_dot_host, sizeof(s_dot_host), "%s", cu.host);
                     s_dot_port = cu.port;
-                    ESP_LOGI(TAG, "主连接已归位 SRAM");
+                    ESP_LOGD(TAG, "主连接已归位 SRAM");
                 } else {
                     dot_close_one(&t);
                 }
@@ -3319,7 +3784,7 @@ static void dot_warm_task(void *arg)
                             s_dot_p_cur[slot] = pick;
                             s_dot_p_last[slot] = now;
                             s_dot_p_ok[slot] = true;
-                            ESP_LOGI(TAG, "备池 +1（PSRAM）%s，共 %d 条", s_up_ips[pick],
+                            ESP_LOGD(TAG, "备池 +1（PSRAM）%s，共 %d 条", s_up_ips[pick],
                                      (int)(slot + 1));
                         } else {
                             dot_close_one(&b);
@@ -3356,6 +3821,7 @@ esp_err_t dns_server_start(void)
     dns_server_reload_rules();
     dns_custom_init();
     cache_init();
+    qlog_alloc();
     dns_job_init();
     dot_ip_load();
     dot_ips_load();

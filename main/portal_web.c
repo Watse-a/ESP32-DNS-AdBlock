@@ -127,7 +127,7 @@ static esp_err_t h_submit(httpd_req_t *req)
     if (ok) json_get_str(body, "password", pass, sizeof(pass));
 
     if (ok && wifi_prov_save_upstream(ssid, pass) != ESP_OK) ok = false;
-    ESP_LOGI(TAG, "配网提交 ssid=%s 结果=%d", ssid, ok ? 1 : 0);
+    ESP_LOGD(TAG, "配网提交 ssid=%s 结果=%d", ssid, ok ? 1 : 0);
 
     return ok ? send_json(req, "{\"success\":true}")
               : send_json(req, "{\"success\":false,\"error\":\"Invalid SSID\"}");

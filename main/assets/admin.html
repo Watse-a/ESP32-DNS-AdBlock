@@ -149,6 +149,11 @@ main{padding:6px 14px 120px;max-width:760px;margin:0 auto}
 .cli .crow.hit .cip::before{background:#ff5b5b}
 .cli .crow.up .cip::before{background:#e0a33c}
 .cli .empty{font-size:13px;color:var(--dim);padding:16px 0}
+/* 客户端行可点：进入该 IP 的查询记录 */
+.cli .crow[data-ip]{cursor:pointer;-webkit-tap-highlight-color:transparent}
+.cli .crow[data-ip]:active{opacity:.6}
+.cli .crow[data-ip] .cip{text-decoration:underline;text-decoration-color:var(--line);
+  text-underline-offset:3px}
 
 .stat{padding:13px 14px;min-height:0;display:flex;flex-direction:column;position:relative}
 .stat .num{font-size:21px;font-weight:700;line-height:1.2;letter-spacing:-.02em;  font-variant-numeric:tabular-nums}
@@ -249,6 +254,27 @@ main{padding:6px 14px 120px;max-width:760px;margin:0 auto}
   color:#fff;background:var(--green-d);border-color:transparent}
 .irow .mini:active{opacity:.85}
 .irow .mini[disabled]{opacity:.55}
+
+/* 自定义规则编辑器：高亮层垫在透明 textarea 下面 */
+.rulebox{position:relative;margin:10px 0 0;height:300px;border:1px solid var(--line);
+  border-radius:12px;overflow:hidden;background:rgba(127,127,127,.06)}
+.rulehl,.ruleta{position:absolute;inset:0;margin:0;padding:12px;box-sizing:border-box;
+  border:0;font:13px/1.65 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  white-space:pre-wrap;overflow-wrap:break-word;word-break:break-all;tab-size:4}
+.rulehl{overflow:hidden;pointer-events:none;color:var(--txt)}
+.ruleta{background:transparent;color:transparent;-webkit-text-fill-color:transparent;
+  caret-color:var(--txt);resize:none;overflow:auto;outline:none}
+.ruleta::placeholder{color:var(--dim);-webkit-text-fill-color:var(--dim)}
+.c-cmt{color:var(--dim)}
+.c-blk{color:#ff6b6b}
+.c-alw{color:#4fb865}
+.eglist{margin:10px 0 0}
+.eglist > div{display:flex;gap:10px;align-items:baseline;padding:7px 0;
+  border-bottom:1px solid var(--line);font-size:12.5px}
+.eglist code{flex:none;max-width:56%;padding:2px 6px;border-radius:6px;
+  background:rgba(127,127,127,.14);color:var(--txt);
+  font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
+.eglist span{color:var(--dim);flex:1;line-height:1.5;text-align:right}
 
 /* 黑/白名单列表 */
 .clist{margin-top:4px}
@@ -418,8 +444,7 @@ main{padding:6px 14px 120px;max-width:760px;margin:0 auto}
       <button class="btn" id="actOta" style="margin:0 0 12px">OTA 升级</button>
       <button class="act" id="actDns"><span>DNS</span><span class="arrow">›</span></button>
       <button class="act" id="actFilters"><span>规则源</span><span class="arrow">›</span></button>
-      <button class="act" id="actBl"><span>黑名单</span><span class="arrow">›</span></button>
-      <button class="act" id="actWl"><span>白名单</span><span class="arrow">›</span></button>
+      <button class="act" id="actCus"><span>自定义规则</span><span class="arrow">›</span></button>
     </div>
     <div class="page" id="pageFilters">
       <button class="back" id="backFilters"><span>‹ 设置</span></button>
@@ -446,24 +471,25 @@ main{padding:6px 14px 120px;max-width:760px;margin:0 auto}
         </div>
       </div>
     </div>
-    <div class="page" id="pageBl">
-      <button class="back" id="backBl"><span>‹ 设置</span></button>
-      <div class="irow">
-        <input class="inp" id="blInput" type="text" placeholder="example.com" autocomplete="off" autocapitalize="off" spellcheck="false">
-        <button class="mini" id="blAdd">添加</button>
+    <div class="page" id="pageCus">
+      <button class="back" id="backCus"><span>‹ 设置</span></button>
+      <div class="hint">每行一条规则，Adblock 风格或 hosts 语法。注释紫色、拦截红色、放行绿色。</div>
+      <div class="rulebox">
+        <pre class="rulehl" id="cusHl" aria-hidden="true"></pre>
+        <textarea class="ruleta" id="cusText" spellcheck="false" autocapitalize="off"
+                  autocomplete="off" placeholder="||example.org^"></textarea>
       </div>
-      <div class="hint">命中即返回 0.0.0.0（含子域）。优先级高于全部规则源。</div>
-      <div class="clist" id="blList"></div>
-    </div>
+      <button class="btn" id="cusSave" style="margin:12px 0 0">保存</button>
+      <div class="hint" id="cusInfo" style="margin-top:8px"></div>
 
-    <div class="page" id="pageWl">
-      <button class="back" id="backWl"><span>‹ 设置</span></button>
-      <div class="irow">
-        <input class="inp" id="wlInput" type="text" placeholder="example.com" autocomplete="off" autocapitalize="off" spellcheck="false">
-        <button class="mini" id="wlAdd">添加</button>
+      <div class="hint" style="margin-top:18px;font-weight:600;color:var(--fg)">示例</div>
+      <div class="eglist">
+        <div><code>! 说明</code><span>以 ! 或 # 开头是注释</span></div>
+        <div><code>||example.org^</code><span>拦截 example.org 及其所有子域</span></div>
+        <div><code>@@||example.org^</code><span>放行 example.org 及其所有子域</span></div>
+        <div><code>127.0.0.1 example.org</code><span>hosts 写法，按拦截处理</span></div>
+        <div><code>/ads[0-9]+\./</code><span>拦截匹配该正则的域名，前面加 @@ 为放行</span></div>
       </div>
-      <div class="hint">命中即放行（含子域），不受规则源影响，走解析 DNS。</div>
-      <div class="clist" id="wlList"></div>
     </div>
   </div>
 </aside>
@@ -508,6 +534,18 @@ main{padding:6px 14px 120px;max-width:760px;margin:0 auto}
     <div class="addrow">
       <button class="btn ghost" id="editCancel">取消</button>
       <button class="btn" id="editSubmit">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="cliModal">
+  <div class="mmask" id="cliMask"></div>
+  <div class="sheet">
+    <div class="mtitle" id="cliTitle">客户端查询记录</div>
+    <div class="hint" id="cliSub"></div>
+    <div id="cliRecs" style="max-height:54vh;overflow-y:auto;margin:6px 0 4px"></div>
+    <div class="addrow">
+      <button class="btn ghost" id="cliClose">关闭</button>
     </div>
   </div>
 </div>
@@ -568,7 +606,7 @@ function render(){
       var pct = tot ? (cl[i].q * 100 / tot) : 0;
       /* 条长就是占比本身，不是按最大那台缩放 */
       var wpx = Math.max(0.8, Math.min(100, pct));
-      h += '<div class="crow"><div class="ctop"><span class="cip">' + cl[i].ip +
+      h += '<div class="crow" data-ip="' + cl[i].ip + '"><div class="ctop"><span class="cip">' + cl[i].ip +
            '</span><span class="cq">' + fmt(cl[i].q) + ' (' + pct.toFixed(1) + '%)</span></div>' +
            '<div class="cbar"><i style="width:' + wpx + '%"></i></div></div>';
     }
@@ -607,6 +645,132 @@ function renderAdsTop(blocked, upb){
   $('adsSum').textContent = fmt(tot) + ' 次';
 }
 
+/* ---------- 客户端查询记录：点排行里的 IP 进二级弹层 ---------- */
+function esc(s){
+  return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){
+    return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c];
+  });
+}
+function fmtTime(ts){
+  if (!ts) return '--';
+  var d = new Date(ts * 1000);
+  if (isNaN(d.getTime())) return '--';
+  var p = function(n){ return n < 10 ? '0' + n : '' + n; };
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+function openClient(ip){
+  $('cliTitle').textContent = ip;
+  $('cliSub').textContent = '读取中…';
+  $('cliRecs').innerHTML = '<div style="padding:18px 0;color:var(--dim);font-size:13px">读取中…</div>';
+  $('cliModal').classList.add('on');
+  fetch('/api/client?ip=' + encodeURIComponent(ip), { cache:'no-store' })
+    .then(function(r){ return r.json(); })
+    .then(function(list){
+      var box = $('cliRecs');
+      if (!list || !list.length){
+        box.innerHTML = '<div style="padding:18px 0;color:var(--dim);font-size:13px">暂无记录（重启后清空）</div>';
+        $('cliSub').textContent = '0 条';
+        return;
+      }
+      var h = '';
+      for (var i = 0; i < list.length; i++){
+        var it = list[i];
+        var dom = esc(it.d);
+        h += '<div class="qrec" data-d="' + dom + '" style="padding:9px 0">' +
+             '<div style="display:flex;align-items:baseline;gap:9px">' +
+             '<span style="flex:none;font-size:11.5px;padding:1px 7px;border-radius:7px;' +
+             (it.b ? 'color:#ff6b6b;background:rgba(255,107,107,.15)'
+                   : 'color:var(--green);background:rgba(79,184,101,.15)') + '">' +
+             (it.b ? '已拦截' : '放行') + '</span>' +
+             '<span style="flex:none;font-size:12px;color:var(--green);font-variant-numeric:tabular-nums">' +
+             fmtTime(it.t) + '</span>' +
+             '<span class="qdom" style="flex:1;font-size:13.5px;word-break:break-all;cursor:pointer;' +
+             'text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px">' +
+             dom + '</span></div>' +
+             '<div class="qmore" style="display:none;margin:9px 0 10px;padding:10px 11px;border-radius:10px;' +
+             'background:var(--track)">' +
+             '<div style="font-size:13px;word-break:break-all">' + dom + '</div>' +
+             '<div style="display:flex;gap:8px;margin:12px 0 2px">' +
+             '<button class="btn" data-block="' + dom + '" style="flex:1;padding:8px 0;' +
+             'font-size:13px;background:#e5484d;border-color:#e5484d;color:#fff">拦截域名</button>' +
+             '<button class="btn" data-allow="' + dom + '" style="flex:1;padding:8px 0;' +
+             'font-size:13px;background:var(--green-d);border-color:var(--green-d);color:#fff">放行域名</button>' +
+             '</div></div></div>';
+      }
+      box.innerHTML = h;
+      $('cliSub').textContent = list.length + ' 条记录 · 时间倒序';
+    })
+    .catch(function(){
+      $('cliRecs').innerHTML = '<div style="padding:18px 0;color:var(--dim);font-size:13px">读取失败</div>';
+      $('cliSub').textContent = '';
+    });
+}
+function closeClient(){ $('cliModal').classList.remove('on'); }
+$('cliClose').addEventListener('click', closeClient);
+$('cliMask').addEventListener('click', closeClient);
+$('cliList').addEventListener('click', function(e){
+  var n = e.target;
+  while (n && n !== this && !n.getAttribute('data-ip')) n = n.parentNode;
+  if (n && n !== this){
+    var ip = n.getAttribute('data-ip');
+    if (ip) openClient(ip);
+  }
+});
+
+function pushCustom(btn, list, d, label, done, tip){
+  var old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '提交中…';
+  fetch('/api/custom/add', {
+    method:'POST',
+    headers:{ 'Content-Type':'application/json' },
+    cache:'no-store',
+    body: JSON.stringify({ list: list, domain: d })
+  })
+    .then(function(r){ return r.json(); })
+    .then(function(x){
+      if (!x || !x.ok) throw new Error((x && (x.error || x.msg)) || '添加失败');
+      btn.textContent = done;
+      toast(tip + d);
+      load();          /* 同步自定义规则，设置页立刻能看到这条 */
+    })
+    .catch(function(er){
+      btn.disabled = false;
+      btn.textContent = old || label;
+      toast(er.message || '添加失败');
+    });
+}
+function blockDomain(btn){
+  var d = btn.getAttribute('data-block');
+  if (!d) return;
+  if (!confirm('把 ' + d + ' 加入黑名单？此域名之后一律拦截。')) return;
+  pushCustom(btn, 'blacklist', d, '拦截域名', '已拦截', '已拦截 ');
+}
+function allowDomain(btn){
+  var d = btn.getAttribute('data-allow');
+  if (!d) return;
+  if (!confirm('把 ' + d + ' 加入白名单？此域名之后不再拦截。')) return;
+  pushCustom(btn, 'whitelist', d, '放行域名', '已放行', '已放行 ');
+}
+$('cliRecs').addEventListener('click', function(e){
+  var n = e.target;
+  while (n && n !== this && !n.getAttribute('data-block') && !n.getAttribute('data-allow') &&
+         !(n.className && String(n.className).indexOf('qdom') >= 0)) n = n.parentNode;
+  if (!n || n === this) return;
+  if (n.getAttribute('data-block')){ blockDomain(n); return; }
+  if (n.getAttribute('data-allow')){ allowDomain(n); return; }
+  var box = n.parentNode;
+  while (box && box !== this && !(box.className && String(box.className).indexOf('qrec') >= 0)) box = box.parentNode;
+  if (!box || box === this) return;
+  var more = box.querySelector('.qmore');
+  if (!more) return;
+  var open = (more.style.display === 'block');
+  /* 同时只留一个展开：先把其它记录的面板全部收起 */
+  var all = this.querySelectorAll('.qmore');
+  for (var i = 0; i < all.length; i++) all[i].style.display = 'none';
+  more.style.display = open ? 'none' : 'block';
+});
 function loadTop(){
   fetch('/api/top', { cache:'no-store' })
     .then(function(r){ return r.json(); })
@@ -641,7 +805,6 @@ function load(){
       render();
       loadTop();
       if ($('pageFilters').classList.contains('on')) renderFilters();
-      if ($('pageBl').classList.contains('on') || $('pageWl').classList.contains('on')) renderCustom();
     })
     .catch(function(){ toast('读取状态失败'); });
 }
@@ -757,8 +920,7 @@ function showPage(p){
   $('pageMain').classList.toggle('on',    p === 'main');
   $('pageFilters').classList.toggle('on', p === 'filters');
   $('pageDns').classList.toggle('on',     p === 'dns');
-  $('pageBl').classList.toggle('on',      p === 'bl');
-  $('pageWl').classList.toggle('on',      p === 'wl');
+  $('pageCus').classList.toggle('on',     p === 'cus');
 }
 
 /* 防护开关 */
@@ -881,7 +1043,7 @@ $('otaGo').addEventListener('click', function(){
 
 /* ---------- 清除数据 ---------- */
 $('actClear').addEventListener('click', function(){
-  if (!confirm('清除统计记录、客户端排行和 DNS 缓存？\n上游、规则、黑白名单都会保留。')) return;
+  if (!confirm('清除统计记录、客户端排行和 DNS 缓存？\n上游、规则源、自定义规则都会保留。')) return;
   fetch('/api/data/clear', { method: 'POST' })
     .then(function(r){ return r.text().then(function(t){ return { ok: r.ok, t: t }; }); })
     .then(function(o){
@@ -891,80 +1053,75 @@ $('actClear').addEventListener('click', function(){
     .catch(function(){ alert('清除失败：请求异常'); });
 });
 
-/* ---------- 黑名单 / 白名单 ---------- */
-$('actBl').addEventListener('click', function(){ showPage('bl'); renderCustom(); });
-$('backBl').addEventListener('click', function(){ showPage('main'); });
-$('actWl').addEventListener('click', function(){ showPage('wl'); renderCustom(); });
-$('backWl').addEventListener('click', function(){ showPage('main'); });
-
-function customArr(bl){
-  var c = S.custom || {};
-  return (bl ? c.blacklist : c.whitelist) || [];
+/* ---------- 自定义规则：一整段文本，原样存设备 ---------- */
+function cusKind(line){
+  var s = line.replace(/^[ \t]+/, '');
+  if (!s) return '';
+  if (s.charAt(0) === '!' || s.charAt(0) === '#') return 'c-cmt';
+  if (s.indexOf('@@') === 0) return 'c-alw';
+  return 'c-blk';
 }
-
-function renderCustomOne(boxId, list, arr){
-  var box = $(boxId);
-  box.innerHTML = '';
-  if (!arr.length){
-    var e = document.createElement('div');
-    e.className = 'hint';
-    e.textContent = '还没有条目';
-    box.appendChild(e);
-    return;
+function cusHL(){
+  var ta = $('cusText'), hl = $('cusHl');
+  if (!ta || !hl) return;
+  var lines = ta.value.split('\n');
+  var out = [];
+  for (var i = 0; i < lines.length; i++){
+    var k = cusKind(lines[i]);
+    var t = lines[i].replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    out.push(k ? '<span class="' + k + '">' + t + '</span>' : t);
   }
-  arr.forEach(function(dom){
-    var row = document.createElement('div'); row.className = 'crow';
-    var s = document.createElement('span');
-    s.className = list === 'blacklist' ? 'cdom blk' : 'cdom';
-    s.textContent = dom;
-    var b = document.createElement('button'); b.className = 'mini del'; b.textContent = '删除';
-    b.addEventListener('click', function(){
-      if (!confirm('删除 ' + dom + '？')) return;
-      b.disabled = true;
-      fetch('/api/custom/del', {
-        method:'POST', headers:{'Content-Type':'application/json'}, cache:'no-store',
-        body: JSON.stringify({ list: list, domain: dom })
-      }).then(function(r){ return r.json(); })
-        .then(function(d){
-          if (!d.ok) throw new Error(d.error || '删除失败');
-          toast('已删除');
-          load();
-        })
-        .catch(function(er){ toast(er.message || '删除失败'); b.disabled = false; });
-    });
-    row.appendChild(s); row.appendChild(b);
-    box.appendChild(row);
-  });
+  /* 末尾多补一个换行，最后一行光标才不会错位 */
+  hl.innerHTML = out.join('\n') + '\n';
+  hl.scrollTop = ta.scrollTop;
+  hl.scrollLeft = ta.scrollLeft;
 }
-
-function renderCustom(){
-  renderCustomOne('blList', 'blacklist', customArr(true));
-  renderCustomOne('wlList', 'whitelist', customArr(false));
-}
-
-function addCustom(bl){
-  var inp = bl ? 'blInput' : 'wlInput';
-  var btn = bl ? 'blAdd' : 'wlAdd';
-  var v = $(inp).value.trim();
-  if (!v){ toast('请输入域名'); return; }
-  $(btn).disabled = true;
-  fetch('/api/custom/add', {
-    method:'POST', headers:{'Content-Type':'application/json'}, cache:'no-store',
-    body: JSON.stringify({ list: bl ? 'blacklist' : 'whitelist', domain: v })
-  }).then(function(r){ return r.json(); })
+function loadCusText(){
+  var info = $('cusInfo');
+  if (info) info.textContent = '读取中…';
+  fetch('/api/custom/text', { cache:'no-store' })
+    .then(function(r){ return r.json(); })
     .then(function(d){
-      if (!d.ok) throw new Error(d.error || '添加失败');
-      $(inp).value = '';
-      toast('已添加');
+      $('cusText').value = d.text || '';
+      cusHL();
+      if (info) info.textContent = '当前：拦截 ' + (d.bl || 0) + ' 条 / 放行 ' + (d.wl || 0) + ' 条';
+    })
+    .catch(function(){
+      if (info) info.textContent = '读取失败';
+      cusHL();
+    });
+}
+$('actCus').addEventListener('click', function(){ showPage('cus'); loadCusText(); });
+$('backCus').addEventListener('click', function(){ showPage('main'); });
+$('cusText').addEventListener('input', cusHL);
+$('cusText').addEventListener('scroll', function(){
+  $('cusHl').scrollTop = this.scrollTop;
+  $('cusHl').scrollLeft = this.scrollLeft;
+});
+$('cusSave').addEventListener('click', function(){
+  var b = this;
+  b.disabled = true;
+  b.textContent = '保存中…';
+  fetch('/api/custom/text', {
+    method:'POST',
+    headers:{ 'Content-Type':'application/json' },
+    cache:'no-store',
+    body: JSON.stringify({ text: $('cusText').value })
+  })
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      if (!d || !d.ok) throw new Error((d && d.error) || '保存失败');
+      $('cusInfo').textContent = '已保存：拦截 ' + d.bl + ' 条 / 放行 ' + d.wl + ' 条' +
+                                 (d.rx ? (' / 正则 ' + d.rx + ' 条') : '');
+      toast('已保存');
       load();
     })
-    .catch(function(e){ toast(e.message || '添加失败'); })
-    .then(function(){ $(btn).disabled = false; });
-}
-$('blAdd').addEventListener('click', function(){ addCustom(true); });
-$('wlAdd').addEventListener('click', function(){ addCustom(false); });
-$('blInput').addEventListener('keydown', function(e){ if (e.key === 'Enter') addCustom(true); });
-$('wlInput').addEventListener('keydown', function(e){ if (e.key === 'Enter') addCustom(false); });
+    .catch(function(e){ toast(e.message || '保存失败'); })
+    .then(function(){
+      b.disabled = false;
+      b.textContent = '保存';
+    });
+});
 
 /* 每个输入框各带一个保存按钮，只提交本栏 */
 function saveDnsItem(which, btn){
