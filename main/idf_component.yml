@@ -1,0 +1,5 @@
+dependencies:
+  idf: ">=5.4"
+  # C3 通过 SPI 提供 WiFi：S3 侧不编译本地射频驱动
+  espressif/esp_wifi_remote: "*"
+  espressif/esp_hosted: "*"

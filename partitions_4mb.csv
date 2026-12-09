@@ -1,0 +1,8 @@
+# 4MB Flash 分区表（S3 N4R2，叠板版，单 app 不做 OTA）
+# app 2MB(0x200000)，其余空间全部给 rules（0x1C0000 = 1.75MB）
+# 无 ota_0/ota_1/otadata，更新固件只能走串口烧录
+# Name,        Type, SubType, Offset,   Size,     Flags
+factory,       app,  factory, 0x10000,  0x200000,
+nvs,           data, nvs,     0x210000, 0x20000,
+custom_rules,  data, spiffs,  0x230000, 0x010000,
+rules,         data, spiffs,  0x240000, 0x1C0000,

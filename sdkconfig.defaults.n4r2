@@ -1,0 +1,48 @@
+#
+# 叠板版增量配置：S3 N4R2(4MB Flash + 2MB PSRAM) 主机 + C3 从机通过 SPI 提供 WiFi
+#
+# 用法（不覆盖现有 N16R8 的 sdkconfig，生成独立的一份）：
+#   idf.py -DSDKCONFIG=sdkconfig.s3n4r2 ^
+#          -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.n4r2" ^
+#          set-target esp32s3 build
+#
+# 注意：esp_hosted / esp_wifi_remote 的 Kconfig 符号名随组件版本略有差异，
+# 第一次 menuconfig 时对着「Component config → ESP-Hosted」页核一遍即可，
+# 不存在的符号会被忽略，不影响其它配置。
+#
+
+# ---- 目标芯片与存储 ----
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# ---- 2MB PSRAM（N4R2 多为 Quad，40MHz 起；识别失败再逐项调）----
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+CONFIG_SPIRAM_SPEED_40M=y
+CONFIG_SPIRAM_BOOT_INIT=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+
+# ---- 分区表换成 4MB 版 ----
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_4mb.csv"
+
+# ---- WiFi：不编译本地射频驱动，全部走 C3 ----
+CONFIG_ESP_WIFI_REMOTE_ENABLED=y
+CONFIG_ESP_WIFI_REMOTE_LIBRARY_ESP_HOSTED=y
+
+# ---- ESP-Hosted 主机侧：SPI 传输 + 叠板引脚（C3 侧见 link_pins.h）----
+CONFIG_ESP_HOSTED_TRANSPORT_SPI=y
+CONFIG_ESP_HOSTED_SPI_CLK_GPIO=13
+CONFIG_ESP_HOSTED_SPI_MOSI_GPIO=12
+CONFIG_ESP_HOSTED_SPI_MISO_GPIO=10
+CONFIG_ESP_HOSTED_SPI_CS_GPIO=1
+CONFIG_ESP_HOSTED_HANDSHAKE_GPIO=4
+CONFIG_ESP_HOSTED_DATA_READY_GPIO=5
+
+# ---- 串口日志：沿用主板固件的降噪策略 ----
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+CONFIG_LOG_BOOTLOADER_LEVEL_WARN=y
