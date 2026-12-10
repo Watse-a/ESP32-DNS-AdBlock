@@ -9,20 +9,18 @@ Wi-Fi 由上层 C3（ESP32-C3 Mini）通过 SPI 提供，ESP-Hosted v3.1.0，
 | 信号 | S3 | C3 |
 | :-- | :-- | :-- |
 | SPI CLK | GP13 | GPIO4 |
-| SPI MOSI | GP12 | GPIO3 |
+| SPI MOSI | **GP21**（底部焊点） | GPIO3 |
 | SPI MISO | GP10 | GPIO1 |
 | SPI CS | GP1 | GPIO7 |
 | HANDSHAKE | GP4 | GPIO10 |
 | DATA_READY | GP5 | GPIO20 |
-| 备用（未启用） | GP6 | GPIO21 |
-| 备用 MOSI（未启用，走 S3 底部焊点） | GP21 | GPIO3 |
 | GND | GND | G |
 
-- **备用 MOSI 的用法与禁区**：C3 GPIO3 是 slave 的 MOSI 输入脚，同时接 S3 GP12（主用）和 GP21（备用）。
-  S3 侧固件只把 GP12 配成 MOSI 输出，**GP21 必须保持未配置（浮空输入）**，
-  否则 GP12 与 GP21 两个输出脚会在同一根网线上互相顶，10 MHz 下直接打架。
-  将来若 GP12 焊盘/走线出问题，只需把 `CONFIG_ESP_HOSTED_HOST_SPI_MOSI_GPIO` 从 12 改 21 重烧，
-  C3 侧不用动。
+- MOSI 实际焊在 **S3 底部焊点 GP21**，不是排针上的 GP12（GP12 上没有任何东西）。
+  这个落点是用「C3 侧逐脚输出不同频率方波、S3 侧扫描全部候选脚」实测出来的：
+  S3 上只有 GPIO1 / GP4 / GP5 / GP10 / GP13 / GP21 六个脚有信号，
+  依次对应 64/32/16/8/4/2 Hz 那一组，其它脚（含 GP12、GP11）全静默。
+- 因为没有多余的 MOSI 候选脚，GP21 就是唯一 MOSI，不存在"双驱动"问题。
 
 - **3.3V 与 3V3 不连**：两块板各自的 LDO，输出对顶会反向灌电。
 - **5V**：S3 的 5V 焊盘已损坏，5V 从 S3 的 USB VBUS/LDO 输入脚引出到 C3 的 5V 焊盘；
