@@ -15,7 +15,14 @@ Wi-Fi 由上层 C3（ESP32-C3 Mini）通过 SPI 提供，ESP-Hosted v3.1.0，
 | HANDSHAKE | GP4 | GPIO10 |
 | DATA_READY | GP5 | GPIO20 |
 | 备用（未启用） | GP6 | GPIO21 |
+| 备用 MOSI（未启用，走 S3 底部焊点） | GP21 | GPIO3 |
 | GND | GND | G |
+
+- **备用 MOSI 的用法与禁区**：C3 GPIO3 是 slave 的 MOSI 输入脚，同时接 S3 GP12（主用）和 GP21（备用）。
+  S3 侧固件只把 GP12 配成 MOSI 输出，**GP21 必须保持未配置（浮空输入）**，
+  否则 GP12 与 GP21 两个输出脚会在同一根网线上互相顶，10 MHz 下直接打架。
+  将来若 GP12 焊盘/走线出问题，只需把 `CONFIG_ESP_HOSTED_HOST_SPI_MOSI_GPIO` 从 12 改 21 重烧，
+  C3 侧不用动。
 
 - **3.3V 与 3V3 不连**：两块板各自的 LDO，输出对顶会反向灌电。
 - **5V**：S3 的 5V 焊盘已损坏，5V 从 S3 的 USB VBUS/LDO 输入脚引出到 C3 的 5V 焊盘；
